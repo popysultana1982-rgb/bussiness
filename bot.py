@@ -5588,6 +5588,74 @@ async def handle_admin_callbacks(query, data: str, context: ContextTypes.DEFAULT
             parse_mode=ParseMode.HTML,
         )
         return
+
+    if data.startswith("adm_stk_step2_sub_"):
+        cat_id = int(data.split("_")[4])
+        conn = get_db()
+        c = conn.cursor()
+        c.execute("SELECT name FROM categories WHERE id = ?", (cat_id,))
+        cat_row = c.fetchone()
+        c.execute("SELECT id, name FROM subcategories WHERE category_id = ? ORDER BY position ASC, id ASC", (cat_id,))
+        subs = c.fetchall()
+        conn.close()
+        cat_name = cat_row["name"] if cat_row else "Category"
+        kb = [[InlineKeyboardButton(f"📁 {s['name']}", callback_data=f"adm_stk_step3_prod_{s['id']}")] for s in subs]
+        kb.append([InlineKeyboardButton("< Back to Categories", callback_data="adm_stk_step1_cats")])
+        await query.edit_message_text(
+            f"📥 <b>[Add Stock — ধাপ ২]</b>\nক্যাটাগরি: <b>{html.escape(cat_name)}</b>\n\nএবার ব্র্যান্ড সিলেক্ট করুন:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=colorize_markup(InlineKeyboardMarkup(kb)),
+        )
+        return
+
+    if data.startswith("adm_stk_step3_prod_"):
+        sub_id = int(data.split("_")[4])
+        conn = get_db()
+        c = conn.cursor()
+        c.execute("SELECT s.name as sub_name, s.category_id, c.name as cat_name FROM subcategories s JOIN categories c ON s.category_id = c.id WHERE s.id = ?", (sub_id,))
+        meta = c.fetchone()
+        c.execute("""
+            SELECT p.id, p.name, p.price_bdt, COUNT(st.id) as stk_cnt
+            FROM products p
+            LEFT JOIN stock st ON p.id = st.product_id AND st.is_sold = 0
+            WHERE p.subcategory_id = ?
+            GROUP BY p.id, p.name, p.price_bdt
+            ORDER BY p.id ASC
+        """, (sub_id,))
+        prods = c.fetchall()
+        conn.close()
+        brand_name = meta["sub_name"] if meta else "Brand"
+        back_cat = meta["category_id"] if meta else 1
+        kb = [
+            [InlineKeyboardButton(f"📦 {p['name']} ({format_price(p['price_bdt'])} Tk) — [Stock: {p['stk_cnt']}]", callback_data=f"adm_stk_step4_add_{p['id']}")]
+            for p in prods
+        ]
+        kb.append([InlineKeyboardButton("< Back to Brands", callback_data=f"adm_stk_step2_sub_{back_cat}")])
+        await query.edit_message_text(
+            f"📥 <b>[Add Stock — ধাপ ৩]</b>\nব্র্যান্ড: <b>{html.escape(brand_name)}</b>\n\nযে প্যাকেজে স্টক যোগ করবেন সেটি সিলেক্ট করুন:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=colorize_markup(InlineKeyboardMarkup(kb)),
+        )
+        return
+
+    if data.startswith("adm_stk_step4_add_"):
+        prod_id = int(data.split("_")[4])
+        conn = get_db()
+        c = conn.cursor()
+        c.execute("SELECT p.name as prod_name, s.name as sub_name FROM products p JOIN subcategories s ON p.subcategory_id = s.id WHERE p.id = ?", (prod_id,))
+        p = c.fetchone()
+        conn.close()
+        pname = f"{p['sub_name']} — {p['prod_name']}" if p else f"Product #{prod_id}"
+        set_user_state(user_id, "ADMIN_WAITING_STOCK_INPUT", {"prod_id": prod_id})
+        await query.message.reply_text(
+            f"📥 <b>[Add Stock — ধাপ ৪]</b>\n"
+            f"📦 প্রোডাক্ট: <b>{html.escape(pname)}</b>\n"
+            f"─────────────────────────────\n"
+            f"এবার অ্যাকাউন্টগুলো মেসেজ করে পাঠান (প্রতি লাইনে ১টি করে) অথবা সরাসরি <b>.txt / .xlsx</b> ফাইল আপলোড করুন:",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
     if data == "adm_btn_step1_cats":
         conn = get_db()
         c = conn.cursor()
