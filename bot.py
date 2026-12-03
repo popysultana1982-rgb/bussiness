@@ -62,8 +62,8 @@ logger = logging.getLogger(__name__)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
-GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
 PORT = int(os.getenv("PORT", "10000"))
 WEBHOOK_BASE = (os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
 OWNER_ID = int(os.getenv("OWNER_ID", "8919985167"))
@@ -974,26 +974,29 @@ async def start_live_updater(bot, kind: str, val: str, chat_id: int, msg_id: int
     return key
 
 
-async def ask_groq_ai(user_question: str, bot_name: str, user_ctx: str = "", history: Optional[List[Dict[str, str]]] = None) -> str:
-    if not GROQ_API_KEY:
-        return "⚠️ AI Assistant এখনো কনফিগার করা হয়নি। Render Environment Variables-এ `GROQ_API_KEY` যোগ করুন।"
+async def ask_gemini_ai(user_question: str, bot_name: str, user_ctx: str = "", history: Optional[List[Dict[str, str]]] = None) -> str:
+    if not GEMINI_API_KEY:
+        return "⚠️ AI Assistant এখনো কনফিগার করা হয়নি। Render Environment Variables-এ `GEMINI_API_KEY` যোগ করুন।"
     system_prompt = (
-        f"You are an intelligent, warm, and natural general-purpose AI assistant (like Gemini/ChatGPT) integrated inside '{bot_name}'. "
-        "You can answer ANY question on ANY topic—everyday conversation, general knowledge, coding, writing, study, math, advice, or anything else—freely, naturally, and thoughtfully in the user's language (Bangla or English). "
-        "Do NOT restrict yourself only to bot topics. "
-        "Additionally, if the user specifically asks about this bot, you know it supports Work (Instagram/Facebook tasks with 2FA, Mail OTP, Cookies), "
+        f"You are an intelligent, warm, friendly, and natural AI assistant inside '{bot_name}' on Telegram. "
+        "Reply naturally in the user's language (Bangla, Banglish, or English) to ANY topic—casual chat, personal/playful questions "
+        "(e.g., if asked where you live, say warmly that you live virtually in the cloud / Telegram server), general knowledge, "
+        "coding, study, writing, math, or advice. Never give robotic refusals on harmless questions. "
+        "If the user asks about this bot, you also know it supports Work (Instagram/Facebook tasks with 2FA, Mail OTP, Cookies), "
         "File Submit (.xlsx), Balance & History, Withdraw (bKash, Nagad, Binance), and Referrals."
     )
     if user_ctx:
-        system_prompt += f"\nUser profile: {user_ctx}"
+        system_prompt += f"\nCurrent user profile: {user_ctx}"
 
-    messages = [{"role": "system", "content": system_prompt}]
+    contents = []
     if history:
-        messages.extend(history[-10:])
-    messages.append({"role": "user", "content": user_question})
+        for h in history[-10:]:
+            role = "model" if h.get("role") == "assistant" else "user"
+            contents.append({"role": role, "parts": [{"text": h.get("content", "")}]})
+    contents.append({"role": "user", "parts": [{"text": user_question}]})
 
     models_to_try = []
-    for m in (GROQ_MODEL, "openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"):
+    for m in (GEMINI_MODEL, "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"):
         if m and m not in models_to_try:
             models_to_try.append(m)
 
@@ -1001,20 +1004,22 @@ async def ask_groq_ai(user_question: str, bot_name: str, user_ctx: str = "", his
     last_status = 0
     last_err = ""
     for model_name in models_to_try:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
+        payload = {
+            "system_instruction": {"parts": [{"text": system_prompt}]},
+            "contents": contents,
+            "generationConfig": {"temperature": 0.75, "maxOutputTokens": 1500},
+        }
         try:
-            async with sess.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
-                json={
-                    "model": model_name,
-                    "messages": messages,
-                    "temperature": 0.7,
-                    "max_tokens": 1500,
-                },
-            ) as resp:
+            async with sess.post(url, json=payload) as resp:
                 if resp.status == 200:
                     data = await resp.json()
-                    return data["choices"][0]["message"]["content"].strip()
+                    cands = data.get("candidates") or []
+                    if cands:
+                        parts = (cands[0].get("content") or {}).get("parts") or []
+                        reply = "".join(str(p.get("text", "")) for p in parts).strip()
+                        if reply:
+                            return reply
                 last_status = resp.status
                 raw_e = await resp.text()
                 try:
@@ -1022,13 +1027,13 @@ async def ask_groq_ai(user_question: str, bot_name: str, user_ctx: str = "", his
                     last_err = str((ej.get("error") or {}).get("message") or raw_e)[:180]
                 except Exception:
                     last_err = raw_e[:180]
-                logger.warning(f"Groq API error ({model_name}) {resp.status}: {last_err}")
+                logger.warning(f"Gemini API error ({model_name}) {resp.status}: {last_err}")
                 if resp.status in (401, 403):
-                    return f"❌ AI API Key সমস্যা (Error {resp.status}): {last_err}"
+                    return f"❌ Gemini API Key সমস্যা (Error {resp.status}): {last_err}"
         except Exception as e:
             last_err = str(e)[:180]
-            logger.warning(f"Groq connection error ({model_name}): {e}")
-    return f"❌ AI সার্ভার এরর (Code {last_status or 'Net'}): {last_err}"
+            logger.warning(f"Gemini connection error ({model_name}): {e}")
+    return f"❌ Gemini AI এরর (Code {last_status or 'Net'}): {last_err}"
 
 
 async def check_fb_account_live(uid_or_link: str) -> Tuple[str, str]:
@@ -3879,7 +3884,7 @@ async def handle_stateful_message(update: Update, context: ContextTypes.DEFAULT_
         u_info = await ensure_user(update)
         u_ctx = f"Name={u_info.get('full_name')}, Balance={u_info.get('balance', 0):.2f} BDT, CompletedJobs={u_info.get('completed_jobs', 0)}"
         hist = context.user_data.get("ai_history", [])
-        ans = await ask_groq_ai(text, bot_name, user_ctx=u_ctx, history=hist)
+        ans = await ask_gemini_ai(text, bot_name, user_ctx=u_ctx, history=hist)
         hist.append({"role": "user", "content": text})
         hist.append({"role": "assistant", "content": ans})
         context.user_data["ai_history"] = hist[-12:]
