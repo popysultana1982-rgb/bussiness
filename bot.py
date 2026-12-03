@@ -63,7 +63,8 @@ logger = logging.getLogger(__name__)
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
+_DISCOVERED_GEMINI_MODEL: Optional[str] = None
 PORT = int(os.getenv("PORT", "10000"))
 WEBHOOK_BASE = (os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
 OWNER_ID = int(os.getenv("OWNER_ID", "8919985167"))
@@ -995,16 +996,11 @@ async def ask_gemini_ai(user_question: str, bot_name: str, user_ctx: str = "", h
             contents.append({"role": role, "parts": [{"text": h.get("content", "")}]})
     contents.append({"role": "user", "parts": [{"text": user_question}]})
 
-    models_to_try = []
-    for m in (GEMINI_MODEL, "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"):
-        if m and m not in models_to_try:
-            models_to_try.append(m)
-
+    global _DISCOVERED_GEMINI_MODEL
     sess = await get_http_session()
-    last_status = 0
-    last_err = ""
-    for model_name in models_to_try:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
+
+    async def _call_model(m_name: str) -> Tuple[Optional[str], int, str]:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{m_name}:generateContent?key={GEMINI_API_KEY}"
         payload = {
             "system_instruction": {"parts": [{"text": system_prompt}]},
             "contents": contents,
@@ -1019,21 +1015,60 @@ async def ask_gemini_ai(user_question: str, bot_name: str, user_ctx: str = "", h
                         parts = (cands[0].get("content") or {}).get("parts") or []
                         reply = "".join(str(p.get("text", "")) for p in parts).strip()
                         if reply:
-                            return reply
-                last_status = resp.status
+                            return reply, 200, ""
                 raw_e = await resp.text()
                 try:
                     ej = json.loads(raw_e)
-                    last_err = str((ej.get("error") or {}).get("message") or raw_e)[:180]
+                    err_m = str((ej.get("error") or {}).get("message") or raw_e)[:180]
                 except Exception:
-                    last_err = raw_e[:180]
-                logger.warning(f"Gemini API error ({model_name}) {resp.status}: {last_err}")
-                if resp.status in (401, 403):
-                    return f"❌ Gemini API Key সমস্যা (Error {resp.status}): {last_err}"
+                    err_m = raw_e[:180]
+                logger.warning(f"Gemini API error ({m_name}) {resp.status}: {err_m}")
+                return None, resp.status, err_m
         except Exception as e:
-            last_err = str(e)[:180]
-            logger.warning(f"Gemini connection error ({model_name}): {e}")
-    return f"❌ Gemini AI এরর (Code {last_status or 'Net'}): {last_err}"
+            logger.warning(f"Gemini connection error ({m_name}): {e}")
+            return None, 0, str(e)[:180]
+
+    models_to_try = []
+    for m in (_DISCOVERED_GEMINI_MODEL, GEMINI_MODEL, "gemini-3.8-flash", "gemini-2.5-flash"):
+        if m and m not in models_to_try:
+            models_to_try.append(m)
+
+    first_status, first_err = 0, ""
+    for m_name in models_to_try:
+        reply, st, err_m = await _call_model(m_name)
+        if reply:
+            _DISCOVERED_GEMINI_MODEL = m_name
+            return reply
+        if st in (401, 403):
+            return f"❌ Gemini API Key সমস্যা (Error {st}): {err_m}"
+        if not first_err:
+            first_status, first_err = st, err_m
+
+    # Auto-discover live active model from Google API if all hardcoded models failed
+    try:
+        list_url = f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}"
+        async with sess.get(list_url) as lresp:
+            if lresp.status == 200:
+                ldata = await lresp.json()
+                cands = []
+                for mod in ldata.get("models", []):
+                    if "generateContent" in (mod.get("supportedGenerationMethods") or []):
+                        mid = str(mod.get("name", "")).replace("models/", "")
+                        if "flash" in mid and "tts" not in mid and "image" not in mid:
+                            cands.insert(0, mid)
+                        elif "gemini" in mid and "tts" not in mid and "image" not in mid and "embedding" not in mid:
+                            cands.append(mid)
+                for mid in cands[:4]:
+                    if mid in models_to_try:
+                        continue
+                    reply, st, err_m = await _call_model(mid)
+                    if reply:
+                        _DISCOVERED_GEMINI_MODEL = mid
+                        return reply
+    except Exception as e:
+        logger.warning(f"Gemini model discovery error: {e}")
+
+    return f"❌ Gemini AI এরর (Code {first_status or 'Net'}): {first_err}"
 
 
 async def check_fb_account_live(uid_or_link: str) -> Tuple[str, str]:
