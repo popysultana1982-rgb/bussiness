@@ -467,6 +467,9 @@ class AsyncDatabase:
             "btn_visibility_json": json.dumps({
                 "work": 1, "fsub": 1, "bal": 1, "wd": 1, "ref": 1, "sup": 1, "new": 1, "ai": 1
             }),
+            "main_btn_layout_json": json.dumps([
+                ["work", "fsub"], ["bal", "wd"], ["ref", "sup"], ["new", "ai"]
+            ]),
             "btn_notices_json": json.dumps({
                 "work": "⚠️ বর্তমানে Work সেকশন সাময়িকভাবে বন্ধ আছে।",
                 "fsub": "⚠️ বর্তমানে File Submit কার্যক্রম সাময়িকভাবে বন্ধ আছে।",
@@ -1011,14 +1014,19 @@ async def ask_groq_ai(user_question: str, bot_name: str, user_ctx: str = "") -> 
                     data = await resp.json()
                     return data["choices"][0]["message"]["content"].strip()
                 last_status = resp.status
-                last_err = (await resp.text())[:200]
+                raw_e = await resp.text()
+                try:
+                    ej = json.loads(raw_e)
+                    last_err = str((ej.get("error") or {}).get("message") or raw_e)[:180]
+                except Exception:
+                    last_err = raw_e[:180]
                 logger.warning(f"Groq API error ({model_name}) {resp.status}: {last_err}")
                 if resp.status in (401, 403):
-                    return f"❌ AI API Key সমস্যা (Error {resp.status})! Render Environment Variables-এ সঠিক GROQ_API_KEY দিন।"
+                    return f"❌ AI API Key সমস্যা (Error {resp.status}): {last_err}"
         except Exception as e:
-            last_err = str(e)
+            last_err = str(e)[:180]
             logger.warning(f"Groq connection error ({model_name}): {e}")
-    return f"❌ AI সার্ভার থেকে উত্তর পাওয়া যায়নি (Code {last_status or 'Network'})। কিছুক্ষণ পর চেষ্টা করুন।"
+    return f"❌ AI সার্ভার এরর (Code {last_status or 'Net'}): {last_err}"
 
 
 async def check_fb_account_live(uid_or_link: str) -> Tuple[str, str]:
@@ -1340,43 +1348,39 @@ async def get_btn_notices() -> Dict[str, str]:
         return {}
 
 
+DEFAULT_MAIN_LAYOUT = [["work", "fsub"], ["bal", "wd"], ["ref", "sup"], ["new", "ai"]]
+
+
+async def get_main_btn_layout() -> List[List[str]]:
+    raw = await get_setting("main_btn_layout_json", "")
+    try:
+        layout = json.loads(raw) if raw else []
+    except Exception:
+        layout = []
+    if not layout or not isinstance(layout, list):
+        layout = [list(r) for r in DEFAULT_MAIN_LAYOUT]
+    # Ensure all standard keys exist in layout
+    present = {k for r in layout for k in r}
+    for k in ("work", "fsub", "bal", "wd", "ref", "sup", "new", "ai"):
+        if k not in present:
+            layout.append([k])
+    return [r for r in layout if r]
+
+
 async def main_keyboard(user_id: int) -> ReplyKeyboardMarkup:
     lbl = await get_main_btn_labels()
     vis = await get_btn_visibility()
+    layout = await get_main_btn_layout()
     extra_btns = json.loads(await get_setting("extra_buttons_json", "[]"))
 
     rows = []
-    r1 = []
-    if vis.get("work", 1):
-        r1.append(kb_btn(lbl["work"], style=btn_style("main_work")))
-    if vis.get("fsub", 1):
-        r1.append(kb_btn(lbl["fsub"], style=btn_style("main_fsub")))
-    if r1:
-        rows.append(r1)
-
-    r2 = []
-    if vis.get("bal", 1):
-        r2.append(kb_btn(lbl["bal"], style=btn_style("main_bal")))
-    if vis.get("wd", 1):
-        r2.append(kb_btn(lbl["wd"], style=btn_style("main_wd")))
-    if r2:
-        rows.append(r2)
-
-    r3 = []
-    if vis.get("ref", 1):
-        r3.append(kb_btn(lbl["ref"], style=btn_style("main_ref")))
-    if vis.get("sup", 1):
-        r3.append(kb_btn(lbl["sup"], style=btn_style("main_sup")))
-    if r3:
-        rows.append(r3)
-
-    r4 = []
-    if vis.get("new", 1):
-        r4.append(kb_btn(lbl["new"], style=btn_style("main_new")))
-    if vis.get("ai", 1):
-        r4.append(kb_btn(lbl.get("ai", "🤖 AI Assistant"), style=btn_style("main_ai")))
-    if r4:
-        rows.append(r4)
+    for row_keys in layout:
+        r = []
+        for k in row_keys:
+            if vis.get(k, 1) and k in lbl:
+                r.append(kb_btn(lbl[k], style=btn_style(f"main_{k}")))
+        if r:
+            rows.append(r)
 
     for i in range(0, len(extra_btns), 2):
         rows.append([kb_btn(b["label"], style=btn_style("main_extra")) for b in extra_btns[i : i + 2]])
@@ -3297,9 +3301,81 @@ async def handle_admin_callback(query, context: ContextTypes.DEFAULT_TYPE, data:
             ])
         for i, b in enumerate(extra_btns):
             kb.append([ikb_btn(f"🗑 Remove Extra: {b['label']}", callback_data=f"adm:btn_del:{i}", style="danger")])
+        kb.append([ikb_btn("📐 বাটন সাজান (Up/Down/Left/Right)", callback_data="adm:btn_layout", style="success")])
         kb.append([ikb_btn("➕ Add Extra Main Button", callback_data="adm:btn_add", style="success")])
         kb.append([ikb_btn("⬅️ Back to Admin Panel", callback_data="adm:home", style="primary")])
         await query.edit_message_text("⌨️ <b>Main Keyboard Buttons Manager</b>", parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb))
+        return
+
+    if action == "btn_layout":
+        layout = await get_main_btn_layout()
+        lbls = await get_main_btn_labels()
+        kb = []
+        for row_keys in layout:
+            kb.append([ikb_btn(lbls.get(k, k), callback_data=f"adm:lay_pick:{k}", style="primary") for k in row_keys])
+        kb.append([ikb_btn("🔄 ডিফল্ট লেআউট রিসেট", callback_data="adm:lay_reset", style="danger")])
+        kb.append([ikb_btn("⬅️ Back", callback_data="adm:btn_mgr", style="primary")])
+        await query.edit_message_text(
+            "📐 <b>Main Keyboard Layout Manager</b>\nযে বাটনটি উপরে, নিচে, ডানে বা বামে সরাতে চান তার ওপর ক্লিক করুন:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(kb),
+        )
+        return
+
+    if action == "lay_reset":
+        await set_setting("main_btn_layout_json", json.dumps(DEFAULT_MAIN_LAYOUT))
+        await handle_admin_callback(query, context, "adm:btn_layout")
+        return
+
+    if action == "lay_pick":
+        k = parts[2]
+        lbls = await get_main_btn_labels()
+        kb = [
+            [ikb_btn("⬆️ উপরে (Up)", callback_data=f"adm:lay_mv:{k}:up", style="success")],
+            [
+                ikb_btn("⬅️ বামে (Left)", callback_data=f"adm:lay_mv:{k}:left", style="primary"),
+                ikb_btn("➡️ ডানে (Right)", callback_data=f"adm:lay_mv:{k}:right", style="primary"),
+            ],
+            [ikb_btn("⬇️ নিচে (Down)", callback_data=f"adm:lay_mv:{k}:down", style="success")],
+            [ikb_btn("🆕 আলাদা রো-তে নিন (New Row)", callback_data=f"adm:lay_mv:{k}:split", style="primary")],
+            [ikb_btn("⬅️ লেআউট তালিকায় ফিরুন", callback_data="adm:btn_layout", style="primary")],
+        ]
+        await query.edit_message_text(
+            f"📐 বাটন সরান: <b>{lbls.get(k, k)}</b>\nকোন দিকে সরাতে চান সিলেক্ট করুন:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(kb),
+        )
+        return
+
+    if action == "lay_mv":
+        k, direction = parts[2], parts[3]
+        layout = await get_main_btn_layout()
+        r_idx, c_idx = -1, -1
+        for ri, row in enumerate(layout):
+            if k in row:
+                r_idx, c_idx = ri, row.index(k)
+                break
+        if r_idx != -1:
+            if direction == "left" and c_idx > 0:
+                layout[r_idx][c_idx], layout[r_idx][c_idx - 1] = layout[r_idx][c_idx - 1], layout[r_idx][c_idx]
+            elif direction == "right" and c_idx < len(layout[r_idx]) - 1:
+                layout[r_idx][c_idx], layout[r_idx][c_idx + 1] = layout[r_idx][c_idx + 1], layout[r_idx][c_idx]
+            elif direction == "up" and r_idx > 0:
+                layout[r_idx].pop(c_idx)
+                layout[r_idx - 1].append(k)
+            elif direction == "down":
+                layout[r_idx].pop(c_idx)
+                if r_idx + 1 < len(layout):
+                    layout[r_idx + 1].append(k)
+                else:
+                    layout.append([k])
+            elif direction == "split":
+                if len(layout[r_idx]) > 1:
+                    layout[r_idx].pop(c_idx)
+                    layout.insert(r_idx + 1, [k])
+            layout = [r for r in layout if r]
+            await set_setting("main_btn_layout_json", json.dumps(layout))
+        await handle_admin_callback(query, context, f"adm:lay_pick:{k}")
         return
 
     if action == "mbtn_vis":
