@@ -1,6 +1,6 @@
 # ==============================================================================
 # FILE: bot.py
-# PROJECT: All-in-One Fast Account, Work & File Submit Bot (Merged & Upgraded)
+# PROJECT: All-in-One Fast Account, Work, File Submit & AI Assistant Bot
 # ==============================================================================
 
 import asyncio
@@ -42,6 +42,11 @@ from telegram.ext import (
 )
 
 try:
+    from telegram import CopyTextButton
+except ImportError:
+    CopyTextButton = None
+
+try:
     import asyncpg
 except ImportError:
     asyncpg = None
@@ -57,6 +62,8 @@ logger = logging.getLogger(__name__)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
 PORT = int(os.getenv("PORT", "10000"))
 WEBHOOK_BASE = (os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
 OWNER_ID = int(os.getenv("OWNER_ID", "8919985167"))
@@ -90,14 +97,24 @@ TX_NAMES = [
 ]
 TX_METHODS = ["bKash", "Nagad", "Binance"]
 
-# Shared HTTP session for ultra-fast API requests (keep-alive)
+MAIL_TYPE_LABELS = {
+    "any": "🌐 যেকোনো মেইল (Any)",
+    "hotmail": "📧 Hotmail",
+    "rec_hotmail": "🔐 Recovery Hotmail",
+    "outlook": "📨 Outlook",
+    "rec_outlook": "🔐 Recovery Outlook",
+    "fr_outlook": "🇫🇷 FR Outlook (@outlook.fr)",
+    "rec_fr_outlook": "🔐 Recovery FR Outlook",
+}
+
 _HTTP_SESSION: Optional[aiohttp.ClientSession] = None
+LIVE_UPDATERS: Dict[str, asyncio.Task] = {}
 
 
 async def get_http_session() -> aiohttp.ClientSession:
     global _HTTP_SESSION
     if _HTTP_SESSION is None or _HTTP_SESSION.closed:
-        connector = aiohttp.TCPConnector(limit=50, ttl_dns_cache=300)
+        connector = aiohttp.TCPConnector(limit=60, ttl_dns_cache=300)
         timeout = aiohttp.ClientTimeout(total=15)
         _HTTP_SESSION = aiohttp.ClientSession(connector=connector, timeout=timeout)
     return _HTTP_SESSION
@@ -117,6 +134,7 @@ def ikb_btn(
     callback_data: Optional[str] = None,
     url: Optional[str] = None,
     switch_inline_query: Optional[str] = None,
+    copy_text: Optional[str] = None,
     style: Optional[str] = "primary",
 ) -> InlineKeyboardButton:
     kwargs: Dict[str, Any] = {}
@@ -126,6 +144,11 @@ def ikb_btn(
         kwargs["url"] = url
     if switch_inline_query is not None:
         kwargs["switch_inline_query"] = switch_inline_query
+    if copy_text is not None and CopyTextButton is not None:
+        kwargs["copy_text"] = CopyTextButton(text=copy_text)
+    elif copy_text is not None and callback_data is None:
+        kwargs["callback_data"] = f"copy_fb:{copy_text[:45]}"
+
     if not style or style == "default":
         return InlineKeyboardButton(text, **kwargs)
     try:
@@ -283,6 +306,7 @@ class AsyncDatabase:
             f"""CREATE TABLE IF NOT EXISTS hotmail_stock (
                 id {serial_pk},
                 email TEXT NOT NULL,
+                mail_type TEXT DEFAULT 'hotmail',
                 raw_token TEXT NOT NULL,
                 status TEXT DEFAULT 'available',
                 used_by BIGINT,
@@ -397,6 +421,7 @@ class AsyncDatabase:
             "ALTER TABLE subcategories ADD COLUMN max_total_limit INTEGER DEFAULT 0",
             "ALTER TABLE subcategories ADD COLUMN daily_user_limit INTEGER DEFAULT 0",
             "ALTER TABLE subcategories ADD COLUMN auto_close_at TEXT DEFAULT ''",
+            "ALTER TABLE hotmail_stock ADD COLUMN mail_type TEXT DEFAULT 'hotmail'",
         ]
         for m in migrations:
             try:
@@ -422,7 +447,8 @@ class AsyncDatabase:
             "password_prefix": "succes@",
             "password_reset_time": "00:00",
             "task_timeout_minutes": "15",
-            "name_gen_mode": "stock_fallback",  # auto | stock_fallback | stock_only
+            "name_gen_mode": "stock_fallback",
+            "mail_stock_mode": "mixed",  # mixed | hotmail | rec_hotmail | outlook | rec_outlook | fr_outlook | rec_fr_outlook
             "support_link": "https://t.me/Talha_juba098",
             "extra_buttons_json": "[]",
             "main_btns_json": json.dumps({
@@ -433,12 +459,13 @@ class AsyncDatabase:
                 "ref": "🎁 My Referral",
                 "sup": "🆘 Support",
                 "new": "🆕 I'm New",
+                "ai": "🤖 AI Assistant",
             }, ensure_ascii=False),
             "btn_switches_json": json.dumps({
-                "work": 1, "fsub": 1, "bal": 1, "wd": 1, "ref": 1, "sup": 1, "new": 1
+                "work": 1, "fsub": 1, "bal": 1, "wd": 1, "ref": 1, "sup": 1, "new": 1, "ai": 1
             }),
             "btn_visibility_json": json.dumps({
-                "work": 1, "fsub": 1, "bal": 1, "wd": 1, "ref": 1, "sup": 1, "new": 1
+                "work": 1, "fsub": 1, "bal": 1, "wd": 1, "ref": 1, "sup": 1, "new": 1, "ai": 1
             }),
             "btn_notices_json": json.dumps({
                 "work": "⚠️ বর্তমানে Work সেকশন সাময়িকভাবে বন্ধ আছে।",
@@ -448,6 +475,7 @@ class AsyncDatabase:
                 "ref": "⚠️ রেফারেল সিস্টেম সাময়িকভাবে বন্ধ আছে।",
                 "sup": "⚠️ সাপোর্ট টিম বর্তমানে অফলাইনে আছে।",
                 "new": "⚠️ টিউটোরিয়াল সেকশন আপডেট হচ্ছে।",
+                "ai": "⚠️ AI Assistant সাময়িকভাবে বন্ধ আছে।",
             }, ensure_ascii=False),
             "msg_welcome": "⭐ Welcome to {bot_name}!\n\n⭐ এই Bot-এর মাধ্যমে আপনি খুব সহজেই আপনার Account Work এবং Facebook / Gmail File Submit করে ইনকাম করতে পারবেন।\n\n⭐ কাজ শুরু করার আগে অবশ্যই Rules মেনে চলুন।\n\n⭐ নিচের Menu থেকে আপনার প্রয়োজনীয় Option বেছে নিন।",
             "msg_support": "💬 <b>Customer Support</b>\n\nযেকোনো সমস্যা বা প্রশ্নের জন্য নিচের বাটনে ক্লিক করে সাপোর্টে যোগাযোগ করুন।",
@@ -489,12 +517,13 @@ class AsyncDatabase:
                 },
                 {
                     "name": "Hotmail OTP",
-                    "prompt": "আপনার Hotmail ফুল টোকেন দিন অথবা স্টকের মেইলের কোড নিন:",
+                    "prompt": "আপনার মেইল ফুল টোকেন দিন (email|password|token|client_id):",
                     "validator": "hotmail_token",
+                    "mail_type": "any",
                 },
                 {
                     "name": "Account Register (Cookies)",
-                    "prompt": "অ্যাকাউন্টের Cookies দিন (ডুপ্লিকেট ও ফরম্যাট চেক করে অ্যাডমিন প্যানেলে পাঠানো হবে):",
+                    "prompt": "অ্যাকাউন্টের Cookies দিন (সাবমিট করার সাথে সাথেই অ্যাডমিন প্যানেলে চলে যাবে):",
                     "validator": "cookies",
                 },
             ]
@@ -507,7 +536,7 @@ class AsyncDatabase:
         if not existing_fsub:
             for cname, fmt, rcol in [
                 ("Facebook", "Uid pas cookies", "UID"),
-                ("Gmail", "email|password", "Email"),
+                ("Gmail", "email password 2fa", "Email"),
             ]:
                 await self.execute(
                     "INSERT INTO file_submit_categories (name, cutoff_time, rate, usdt_rate, required_format, report_col, is_active) VALUES (?, ?, ?, ?, ?, ?, 1)",
@@ -517,7 +546,7 @@ class AsyncDatabase:
         existing_guide = await self.fetchone("SELECT id FROM guide_categories LIMIT 1")
         if not existing_guide:
             for gname, gtext in [
-                ("Instagram", "📸 Instagram কাজের নিয়ম:\n১. 💼 Work -> 📸 Instagram Work ▸ -> USA Instagram • ৳5 এ ক্লিক করুন।\n২. বটের দেওয়া নাম, ইউজারনেম ও পাসওয়ার্ড কপি করে একাউন্ট খুলুন।\n৩. ধাপে ধাপে 2FA, Hotmail ও Cookies সাবমিট করুন।"),
+                ("Instagram", "📸 Instagram কাজের নিয়ম:\n১. 💼 Work -> 📸 Instagram Work ▸ -> USA Instagram • ৳5 এ ক্লিক করুন।\n২. বটের দেওয়া নাম, ইউজারনেম ও পাসওয়ার্ড কপি করে একাউন্ট খুলুন।\n৩. ধাপে ধাপে 2FA, Mail ও Cookies সাবমিট করুন।"),
                 ("Facebook", "📘 Facebook File Submit গাইডলাইন এখনো আপডেট হয়নি।"),
                 ("Gmail", "📧 Gmail File Submit গাইডলাইন এখনো আপডেট হয়নি।"),
             ]:
@@ -530,7 +559,7 @@ class AsyncDatabase:
 db = AsyncDatabase(DATABASE_URL)
 
 # ==============================================================================
-# IN-MEMORY CACHE & ACTIVE TASK REGISTRY (FOR AUTO-TIMEOUT)
+# IN-MEMORY CACHE & ACTIVE TASK REGISTRY
 # ==============================================================================
 _SETTINGS_CACHE: Dict[str, str] = {}
 _ADMINS_CACHE: Optional[Dict[int, str]] = None
@@ -538,8 +567,6 @@ _USERS_CACHE: Dict[int, Dict[str, Any]] = {}
 _CATS_CACHE: Optional[List[Dict[str, Any]]] = None
 _SUBS_CACHE: Dict[int, List[Dict[str, Any]]] = {}
 _FJOIN_OK_CACHE: Dict[int, float] = {}
-
-# Active tasks tracked globally for background timeout cleanup: {user_id: task_dict}
 ACTIVE_TASKS: Dict[int, Dict[str, Any]] = {}
 
 DEFAULT_BTN_STYLES: Dict[str, str] = {
@@ -550,6 +577,7 @@ DEFAULT_BTN_STYLES: Dict[str, str] = {
     "main_ref": "primary",
     "main_sup": "primary",
     "main_new": "primary",
+    "main_ai": "success",
     "main_extra": "primary",
     "main_admin": "danger",
     "work_cat": "primary",
@@ -565,6 +593,15 @@ DEFAULT_BTN_STYLES: Dict[str, str] = {
     "inline_wd_method": "primary",
     "inline_guide": "primary",
     "inline_support": "primary",
+    "adm_toggle_bot": "primary",
+    "adm_pending": "success",
+    "adm_easy_rep": "success",
+    "adm_gen_tools": "success",
+    "adm_live_chk": "success",
+    "adm_stock": "primary",
+    "adm_work_mgr": "success",
+    "adm_fsub_mgr": "success",
+    "adm_back": "primary",
 }
 
 BTN_COLOR_GROUPS: Dict[str, Tuple[str, List[Tuple[str, str]]]] = {
@@ -578,6 +615,7 @@ BTN_COLOR_GROUPS: Dict[str, Tuple[str, List[Tuple[str, str]]]] = {
             ("main_ref", "🎁 My Referral"),
             ("main_sup", "🆘 Support"),
             ("main_new", "🆕 I'm New"),
+            ("main_ai", "🤖 AI Assistant"),
             ("main_extra", "➕ Extra Custom Buttons"),
             ("main_admin", "⚙️ Admin Panel"),
         ],
@@ -603,6 +641,20 @@ BTN_COLOR_GROUPS: Dict[str, Tuple[str, List[Tuple[str, str]]]] = {
             ("inline_wd_method", "💳 Withdraw Methods"),
             ("inline_guide", "🎬 Guide Items"),
             ("inline_support", "📞 Contact Support"),
+        ],
+    ),
+    "admin": (
+        "⚙️ Admin Panel Buttons",
+        [
+            ("adm_toggle_bot", "🟢/🔴 Bot Status"),
+            ("adm_pending", "📂 Pending Work"),
+            ("adm_easy_rep", "📤 Easy Work Report"),
+            ("adm_gen_tools", "🔐 2FA & Name Generator"),
+            ("adm_live_chk", "🔍 Live Account Checker"),
+            ("adm_stock", "📦 Stock & Mode"),
+            ("adm_work_mgr", "🛠 Work & Steps"),
+            ("adm_fsub_mgr", "📁 File Submit Cats"),
+            ("adm_back", "⬅️ Back to Admin Panel"),
         ],
     ),
 }
@@ -721,14 +773,12 @@ async def get_active_subcategories(cat_id: int) -> List[Dict[str, Any]]:
 
 
 # ==============================================================================
-# EXTERNAL & LOCAL API ENGINES (2FA TOTP, HOTMAIL OTP, LIVE ACCOUNT CHECKER)
+# EXTERNAL & LOCAL API ENGINES (2FA TOTP, HOTMAIL/OUTLOOK OTP, LIVE CHECK, GROQ AI)
 # ==============================================================================
 def generate_local_totp(secret: str, digits: int = 6, period: int = 30) -> Tuple[Optional[str], int, Optional[str]]:
-    """Instant 0ms local TOTP generator compatible with 2fa.yamin.bd/api/totp."""
     clean = re.sub(r"[\s\-]+", "", secret.strip()).upper()
     if len(clean) < 8:
         return None, 0, "2FA Key খুব ছোট (কমপক্ষে ৮ অক্ষর হতে হবে)।"
-    # Pad base32
     pad_len = (8 - len(clean) % 8) % 8
     clean_padded = clean + ("=" * pad_len)
     try:
@@ -751,7 +801,6 @@ async def fetch_2fa_code(secret: str) -> Tuple[Optional[str], int, Optional[str]
     otp, rem, err = generate_local_totp(secret)
     if otp:
         return otp, rem, None
-    # Fallback to 2fa.yamin.bd API if local parse fails
     try:
         sess = await get_http_session()
         async with sess.post(TOTP_API_URL, json={"secret": secret.strip(), "digits": 6, "period": 30, "algo": "SHA1"}) as resp:
@@ -764,11 +813,23 @@ async def fetch_2fa_code(secret: str) -> Tuple[Optional[str], int, Optional[str]
     return None, 0, err or "ভ্যালিড 2FA কোড তৈরি করা যায়নি।"
 
 
-async def fetch_hotmail_otp(raw_token: str, retries: int = 2) -> Tuple[bool, Optional[str], str]:
-    """Calls https://code.yamin.bd/api.php?action=fetch with persistent aiohttp session."""
+def detect_mail_type(raw_token: str) -> str:
+    parts = [p.strip() for p in raw_token.strip().split("|")]
+    email = parts[0].lower() if parts else ""
+    has_rec = len(parts) >= 5 and "@" in parts[4]
+    if email.endswith("@outlook.fr"):
+        return "rec_fr_outlook" if has_rec else "fr_outlook"
+    elif email.endswith("@outlook.com"):
+        return "rec_outlook" if has_rec else "outlook"
+    else:
+        return "rec_hotmail" if has_rec else "hotmail"
+
+
+async def fetch_hotmail_otp_details(raw_token: str, retries: int = 1) -> Dict[str, Any]:
+    """Calls https://code.yamin.bd/api.php?action=fetch and returns full details."""
     parts = [p.strip() for p in raw_token.strip().split("|")]
     if len(parts) < 4:
-        return False, None, "ভুল ফরম্যাট! অবশ্যই `email|password|refresh_token|client_id` হতে হবে।"
+        return {"ok": False, "error": "ভুল ফরম্যাট! `email|password|refresh_token|client_id` হতে হবে।"}
     payload = {
         "email": parts[0],
         "password": parts[1],
@@ -776,33 +837,175 @@ async def fetch_hotmail_otp(raw_token: str, retries: int = 2) -> Tuple[bool, Opt
         "client_id": parts[3],
     }
     sess = await get_http_session()
-    last_err = "কোনো OTP কোড পাওয়া যায়নি।"
+    last_err = "ইনবক্সে এখনো কোনো কোড পাওয়া যায়নি।"
     for attempt in range(retries):
         try:
             async with sess.post(HOTMAIL_API_URL, json=payload) as resp:
                 if resp.status == 200:
                     data = await resp.json(content_type=None)
-                    if data.get("status") and data.get("code"):
-                        return True, str(data["code"]), "OTP সফলভাবে পাওয়া গেছে!"
                     msgs = data.get("messages") or []
-                    if msgs:
-                        # Try extracting 6-digit code from latest message snippet
-                        joined = " ".join(str(m) for m in msgs[:2])
-                        m_code = re.search(r"\b(\d{6})\b", joined)
+                    subject = ""
+                    snippet = ""
+                    if msgs and isinstance(msgs, list):
+                        first_m = msgs[0]
+                        if isinstance(first_m, dict):
+                            subject = str(first_m.get("subject") or first_m.get("title") or "")
+                            snippet = str(first_m.get("body") or first_m.get("text") or first_m.get("snippet") or "")
+                        else:
+                            snippet = str(first_m)
+                    code = str(data.get("code") or "").strip()
+                    if not code and (subject or snippet):
+                        m_code = re.search(r"\b(\d{4,8})\b", f"{subject} {snippet}")
                         if m_code:
-                            return True, m_code.group(1), "ইনবক্স থেকে কোড পাওয়া গেছে!"
+                            code = m_code.group(1)
+                    if data.get("status") or code or subject or snippet:
+                        return {
+                            "ok": True,
+                            "email": parts[0],
+                            "code": code or "N/A",
+                            "subject": subject or "Latest Inbox Message",
+                            "message": snippet[:200] if snippet else (code or "No message preview"),
+                        }
                     last_err = data.get("message") or data.get("error") or "ইনবক্সে এখনো নতুন কোনো OTP কোড আসেনি।"
                 else:
                     last_err = f"API স্ট্যাটাস: {resp.status}"
         except Exception as e:
             last_err = f"কানেকশন এরর: {e}"
         if attempt < retries - 1:
-            await asyncio.sleep(2.5)
-    return False, None, last_err
+            await asyncio.sleep(2.0)
+    return {"ok": False, "email": parts[0], "error": last_err}
+
+
+def build_live_mail_text(res: Dict[str, Any], live_on: bool = True) -> str:
+    now_t = datetime.datetime.now(BD_TZ).strftime("%I:%M:%S %p")
+    if res.get("ok"):
+        txt = (
+            f"📩 <b>Outlook / Hotmail OTP Found!</b>\n"
+            f"📧 <b>Email:</b> <code>{res.get('email')}</code>\n"
+            f"📌 <b>Subject:</b> {res.get('subject')}\n"
+            f"🔢 <b>Code / Message:</b> <code>{res.get('code')}</code>"
+        )
+    else:
+        txt = (
+            f"📩 <b>Outlook / Hotmail Live Reader</b>\n"
+            f"📧 <b>Email:</b> <code>{res.get('email', 'N/A')}</code>\n"
+            f"⏳ <b>Status:</b> {res.get('error')}"
+        )
+    if live_on:
+        txt += f"\n⏳ <i>প্রতি ৫ সেকেন্ডে অটো-আপডেট হচ্ছে ({now_t})</i>"
+    else:
+        txt += f"\n⏹ <i>লাইভ অটো-আপডেট বন্ধ করা হয়েছে ({now_t})</i>"
+    return txt
+
+
+def build_live_mail_kb(key: str, code_val: Optional[str], live_on: bool = True) -> InlineKeyboardMarkup:
+    row1 = [ikb_btn("🔄 Refresh Code", callback_data=f"live_ref:{key}", style="success")]
+    if code_val and code_val != "N/A":
+        row1.append(ikb_btn("📋 Copy Code", copy_text=code_val, style="primary"))
+    if live_on:
+        row1.append(ikb_btn("⏹ Off", callback_data=f"live_off:{key}", style="danger"))
+    return InlineKeyboardMarkup([row1])
+
+
+def build_live_2fa_text(secret: str, otp: str, rem: int, live_on: bool = True) -> str:
+    now_t = datetime.datetime.now(BD_TZ).strftime("%I:%M:%S %p")
+    txt = (
+        f"🔐 <b>Live 2FA Authenticator</b>\n"
+        f"🔑 <b>Key:</b> <code>{secret[:12]}...</code>\n"
+        f"🔢 <b>2FA Code:</b> <code>{otp}</code>\n"
+        f"⏱ <b>Time Remaining:</b> {rem}s"
+    )
+    if live_on:
+        txt += f"\n⏳ <i>প্রতি ৫ সেকেন্ডে অটো-আপডেট হচ্ছে ({now_t})</i>"
+    else:
+        txt += f"\n⏹ <i>অটো-আপডেট বন্ধ করা হয়েছে ({now_t})</i>"
+    return txt
+
+
+def build_live_2fa_kb(key: str, otp: str, live_on: bool = True) -> InlineKeyboardMarkup:
+    row1 = [
+        ikb_btn("🔄 Refresh", callback_data=f"live_ref:{key}", style="success"),
+        ikb_btn("📋 Copy Code", copy_text=otp, style="primary"),
+    ]
+    if live_on:
+        row1.append(ikb_btn("⏹ Off", callback_data=f"live_off:{key}", style="danger"))
+    return InlineKeyboardMarkup([row1])
+
+
+# Store active live parameters: {key: {"kind": "mail"|"2fa", "val": ..., "chat_id": ..., "msg_id": ..., "on": True}}
+LIVE_META: Dict[str, Dict[str, Any]] = {}
+
+
+async def start_live_updater(bot, kind: str, val: str, chat_id: int, msg_id: int) -> str:
+    key = uuid.uuid4().hex[:10]
+    LIVE_META[key] = {"kind": kind, "val": val, "chat_id": chat_id, "msg_id": msg_id, "on": True}
+
+    async def _loop():
+        try:
+            for _ in range(24):  # up to 2 minutes (24 * 5s)
+                await asyncio.sleep(5)
+                meta = LIVE_META.get(key)
+                if not meta or not meta.get("on"):
+                    break
+                if kind == "mail":
+                    res = await fetch_hotmail_otp_details(val, retries=1)
+                    txt = build_live_mail_text(res, live_on=True)
+                    kb = build_live_mail_kb(key, res.get("code"), live_on=True)
+                else:
+                    otp, rem, _ = await fetch_2fa_code(val)
+                    if not otp:
+                        break
+                    txt = build_live_2fa_text(val, otp, rem, live_on=True)
+                    kb = build_live_2fa_kb(key, otp, live_on=True)
+                try:
+                    await bot.edit_message_text(chat_id=chat_id, message_id=msg_id, text=txt, parse_mode=ParseMode.HTML, reply_markup=kb)
+                except Exception:
+                    pass
+        finally:
+            meta = LIVE_META.get(key)
+            if meta and meta.get("on"):
+                meta["on"] = False
+            LIVE_UPDATERS.pop(key, None)
+
+    LIVE_UPDATERS[key] = asyncio.create_task(_loop())
+    return key
+
+
+async def ask_groq_ai(user_question: str, bot_name: str) -> str:
+    if not GROQ_API_KEY:
+        return "⚠️ AI Assistant এখনো কনফিগার করা হয়নি। Render Environment Variables-এ `GROQ_API_KEY` যোগ করুন।"
+    system_prompt = (
+        f"You are the friendly Bangla & English AI Assistant inside the '{bot_name}' Telegram bot. "
+        "Help users understand how to do Work (Instagram/Facebook account creation with 2FA, Hotmail/Outlook OTP, Cookies), "
+        "how to submit Excel (.xlsx) files in File Submit, how to check Balance & History, how to Withdraw (bKash, Nagad, Binance), "
+        "and how Referrals work. Keep answers concise, clear, and helpful in the user's language (mostly Bangla)."
+    )
+    sess = await get_http_session()
+    try:
+        async with sess.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
+            json={
+                "model": GROQ_MODEL,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_question},
+                ],
+                "temperature": 0.6,
+                "max_tokens": 500,
+            },
+        ) as resp:
+            if resp.status == 200:
+                data = await resp.json()
+                return data["choices"][0]["message"]["content"].strip()
+            err_txt = await resp.text()
+            logger.warning(f"Groq API error {resp.status}: {err_txt}")
+            return "❌ AI সার্ভার থেকে উত্তর পাওয়া যায়নি, কিছুক্ষণ পর চেষ্টা করুন।"
+    except Exception as e:
+        return f"❌ AI কানেকশন এরর: {e}"
 
 
 async def check_fb_account_live(uid_or_link: str) -> Tuple[str, str]:
-    """Fast Facebook UID/Profile live status check."""
     uid = uid_or_link.strip().rstrip("/").split("/")[-1].split("?")[0]
     if "profile.php?id=" in uid_or_link:
         m = re.search(r"id=(\d+)", uid_or_link)
@@ -825,7 +1028,6 @@ async def check_fb_account_live(uid_or_link: str) -> Tuple[str, str]:
 
 
 async def check_ig_account_live(username: str) -> Tuple[str, str]:
-    """Fast Instagram username/profile live status check."""
     uname = username.strip().lstrip("@").split("/")[-1].split("?")[0]
     url = f"https://www.instagram.com/{uname}/"
     headers = {
@@ -879,13 +1081,6 @@ async def notify_admins_low_stock(bot, stock_type: str, remaining: int) -> None:
 
 
 async def acquire_name_and_username(user_id: int, bot=None) -> Tuple[Optional[str], Optional[str], Optional[int], Optional[int], str]:
-    """
-    Respects name_gen_mode:
-    - auto: generates random Name + Username (or recycled)
-    - stock_fallback: uses uploaded name_stock/username_stock first, falls back to auto
-    - stock_only: uses ONLY uploaded stock; returns (None, None, None, None, err) if empty
-    Returns: (full_name, username, name_stock_id, uname_stock_id, error_msg)
-    """
     mode = await get_setting("name_gen_mode", "stock_fallback")
     now_str = datetime.datetime.now(BD_TZ).strftime("%Y-%m-%d %H:%M:%S")
     chosen_name: Optional[str] = None
@@ -913,14 +1108,12 @@ async def acquire_name_and_username(user_id: int, bot=None) -> Tuple[Optional[st
                 asyncio.create_task(notify_admins_low_stock(bot, "Username Stock", rem_u))
 
         if mode == "stock_only" and (not chosen_name or not chosen_uname):
-            # Rollback partial claim if one was empty
             if name_sid:
                 await db.execute("UPDATE name_stock SET status = 'available', used_by = NULL WHERE id = ?", (name_sid,))
             if uname_sid:
                 await db.execute("UPDATE username_stock SET status = 'available', used_by = NULL WHERE id = ?", (uname_sid,))
             return None, None, None, None, "❌ স্টকে Name বা Username শেষ হয়ে গেছে! অনুগ্রহ করে অ্যাডমিনকে জানান।"
 
-    # Auto / Fallback generation
     if not chosen_name or not chosen_uname:
         rec = await db.fetchone(
             "SELECT * FROM recycled_usernames WHERE last_user_id != ? ORDER BY id ASC LIMIT 1",
@@ -953,8 +1146,12 @@ async def acquire_name_and_username(user_id: int, bot=None) -> Tuple[Optional[st
     return chosen_name, chosen_uname, name_sid, uname_sid, ""
 
 
-async def acquire_hotmail_from_stock(user_id: int, bot=None) -> Optional[Dict[str, Any]]:
-    row = await db.fetchone("SELECT * FROM hotmail_stock WHERE status = 'available' ORDER BY id ASC LIMIT 1")
+async def acquire_hotmail_from_stock(user_id: int, bot=None, mail_type: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    mtype = mail_type or (await get_setting("mail_stock_mode", "mixed"))
+    if mtype in ("mixed", "any", ""):
+        row = await db.fetchone("SELECT * FROM hotmail_stock WHERE status = 'available' ORDER BY id ASC LIMIT 1")
+    else:
+        row = await db.fetchone("SELECT * FROM hotmail_stock WHERE status = 'available' AND mail_type = ? ORDER BY id ASC LIMIT 1", (mtype,))
     if not row:
         return None
     now_str = datetime.datetime.now(BD_TZ).strftime("%Y-%m-%d %H:%M:%S")
@@ -966,7 +1163,6 @@ async def acquire_hotmail_from_stock(user_id: int, bot=None) -> Optional[Dict[st
 
 
 async def release_task_resources(task: Dict[str, Any], user_id: int) -> None:
-    """Returns unused Name, Username, and Hotmail back to stock/recycle pool."""
     if task.get("name_stock_id"):
         await db.execute("UPDATE name_stock SET status = 'available', used_by = NULL, used_at = NULL WHERE id = ?", (task["name_stock_id"],))
     if task.get("uname_stock_id"):
@@ -984,27 +1180,45 @@ async def release_task_resources(task: Dict[str, Any], user_id: int) -> None:
 
 
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
-HOTMAIL_DOMAINS = ("@hotmail.com", "@outlook.com", "@live.com", "@msn.com")
+ALL_MAIL_DOMAINS = ("@hotmail.com", "@outlook.com", "@outlook.fr", "@live.com", "@msn.com")
 
 
-async def validate_step_input(validator_type: str, text: str) -> Tuple[bool, str, str]:
+def is_valid_cookies_format(val: str) -> bool:
+    v = val.strip()
+    if len(v) < 20:
+        return False
+    if v.startswith("[") or v.startswith("{"):
+        try:
+            parsed = json.loads(v)
+            if isinstance(parsed, (list, dict)):
+                return True
+        except Exception:
+            pass
+    return any(k in v for k in ("c_user=", "xs=", "sessionid=", "ds_user_id=", "csrftoken=", "datr=", "sb="))
+
+
+async def validate_step_input(validator_type: str, text: str, required_mail_type: str = "any") -> Tuple[bool, str, str]:
     val = text.strip()
     if validator_type == "hotmail_token":
-        parts = val.split("|")
+        parts = [p.strip() for p in val.split("|")]
         if len(parts) < 4:
-            return False, "❌ ভুল ফরম্যাট! হটমেইল ফুল টোকেনটি অবশ্যই `email|password|refresh_token|client_id` থাকতে হবে।", ""
-        email = parts[0].strip().lower()
-        pwd = parts[1].strip()
-        refresh_token = parts[2].strip()
-        client_id = parts[3].strip()
-        if not any(email.endswith(d) for d in HOTMAIL_DOMAINS) or "@" not in email:
-            return False, "❌ ভ্যালিড Hotmail/Outlook ইমেইল পাওয়া যায়নি!", ""
+            return False, "❌ ভুল ফরম্যাট! মেইল ফুল টোকেনটি অবশ্যই `email|password|refresh_token|client_id` থাকতে হবে।", ""
+        email = parts[0].lower()
+        pwd = parts[1]
+        refresh_token = parts[2]
+        client_id = parts[3]
+        if not any(email.endswith(d) for d in ALL_MAIL_DOMAINS) or "@" not in email:
+            return False, "❌ ভ্যালিড Hotmail / Outlook / FR Outlook ইমেইল পাওয়া যায়নি!", ""
         if len(pwd) < 3:
             return False, "❌ পাসওয়ার্ড অংশটি সঠিক নয়!", ""
         if not refresh_token.startswith("M.") or len(refresh_token) < 40:
-            return False, "❌ Refresh Token সঠিক নয়! অনুগ্রহ করে সম্পূর্ণ ফুল টোকেন দিন।", ""
+            return False, "❌ Refresh Token সঠিক নয়! সম্পূর্ণ ফুল টোকেন দিন।", ""
         if not UUID_RE.match(client_id):
-            return False, "❌ Client ID (UUID) সঠিক নয়! সম্পূর্ণ ফুল টোকেনটি কপি করে দিন।", ""
+            return False, "❌ Client ID (UUID) সঠিক নয়!", ""
+        detected = detect_mail_type(val)
+        if required_mail_type and required_mail_type != "any" and detected != required_mail_type:
+            expected_lbl = MAIL_TYPE_LABELS.get(required_mail_type, required_mail_type)
+            return False, f"❌ এই কাজে শুধুমাত্র <b>{expected_lbl}</b> গ্রহণযোগ্য! আপনি দিয়েছেন: <code>{MAIL_TYPE_LABELS.get(detected, detected)}</code>", ""
         return True, "", email
     elif validator_type in ("2fa", "2fa_generate"):
         clean = re.sub(r"[\s\-]+", "", val).upper()
@@ -1015,8 +1229,8 @@ async def validate_step_input(validator_type: str, text: str) -> Tuple[bool, str
             return False, f"❌ {err}", ""
         return True, "", ""
     elif validator_type == "cookies":
-        if len(val) < 20 or not any(k in val for k in ("sessionid=", "c_user=", "xs=", "ds_user_id=", "csrftoken=")):
-            return False, "❌ ভ্যালিড Cookies ফরম্যাট নয়! অবশ্যই `sessionid=` বা `c_user=`/`xs=` থাকতে হবে।", ""
+        if not is_valid_cookies_format(val):
+            return False, "❌ ভ্যালিড Cookies ফরম্যাট নয়! (`c_user=...; xs=...` বা `sessionid=...` বা JSON দিন)", ""
         c_hash = hashlib.sha256(val.encode("utf-8")).hexdigest()
         dup = await db.fetchone("SELECT cookie_hash FROM used_cookies WHERE cookie_hash = ?", (c_hash,))
         if dup:
@@ -1079,7 +1293,8 @@ async def get_main_btn_labels() -> Dict[str, str]:
     raw = await get_setting("main_btns_json", "{}")
     defaults = {
         "work": "💼 Work", "fsub": "📁 File Submit", "bal": "💰 Balance",
-        "wd": "💸 Withdraw", "ref": "🎁 My Referral", "sup": "🆘 Support", "new": "🆕 I'm New"
+        "wd": "💸 Withdraw", "ref": "🎁 My Referral", "sup": "🆘 Support",
+        "new": "🆕 I'm New", "ai": "🤖 AI Assistant"
     }
     try:
         defaults.update(json.loads(raw))
@@ -1139,8 +1354,13 @@ async def main_keyboard(user_id: int) -> ReplyKeyboardMarkup:
     if r3:
         rows.append(r3)
 
+    r4 = []
     if vis.get("new", 1):
-        rows.append([kb_btn(lbl["new"], style=btn_style("main_new"))])
+        r4.append(kb_btn(lbl["new"], style=btn_style("main_new")))
+    if vis.get("ai", 1):
+        r4.append(kb_btn(lbl.get("ai", "🤖 AI Assistant"), style=btn_style("main_ai")))
+    if r4:
+        rows.append(r4)
 
     for i in range(0, len(extra_btns), 2):
         rows.append([kb_btn(b["label"], style=btn_style("main_extra")) for b in extra_btns[i : i + 2]])
@@ -1176,24 +1396,24 @@ async def admin_panel_keyboard() -> InlineKeyboardMarkup:
             ikb_btn(fj_label, callback_data="adm:fjoin_mgr", style="primary"),
         ],
         [
-            ikb_btn("📂 Pending Work", callback_data="adm:pending_files", style="success"),
-            ikb_btn("📤 Work Report (.xlsx)", callback_data="adm:upload_report", style="success"),
+            ikb_btn("📂 Pending Work", callback_data="adm:pending_files", style=btn_style("adm_pending")),
+            ikb_btn("📤 Easy Work Report", callback_data="adm:easy_work_rep", style=btn_style("adm_easy_rep")),
         ],
         [
             ikb_btn("📁 Pending File Submit", callback_data="adm:pending_fsub", style="primary"),
             ikb_btn("📊 File Submit Report (.xlsx)", callback_data="adm:fsub_report_pick", style="primary"),
         ],
         [
-            ikb_btn("🔐 2FA & Name Generator", callback_data="adm:gen_tools", style="success"),
-            ikb_btn("🔍 Live Account Checker", callback_data="adm:live_checker", style="success"),
+            ikb_btn("🔐 2FA & Name Generator", callback_data="adm:gen_tools", style=btn_style("adm_gen_tools")),
+            ikb_btn("🔍 Live Account Checker", callback_data="adm:live_checker", style=btn_style("adm_live_chk")),
         ],
         [
-            ikb_btn("📦 Stock & Generator Mode", callback_data="adm:stock_mgr", style="primary"),
+            ikb_btn("📦 Stock & Generator Mode", callback_data="adm:stock_mgr", style=btn_style("adm_stock")),
             ikb_btn("⏱ Timers & Auto-Close", callback_data="adm:timer_mgr", style="primary"),
         ],
         [
-            ikb_btn("🛠 Work & Steps", callback_data="adm:work_mgr", style="success"),
-            ikb_btn("📁 File Submit Cats", callback_data="adm:fsub_mgr", style="success"),
+            ikb_btn("🛠 Work & Steps", callback_data="adm:work_mgr", style=btn_style("adm_work_mgr")),
+            ikb_btn("📁 File Submit Cats", callback_data="adm:fsub_mgr", style=btn_style("adm_fsub_mgr")),
         ],
         [
             ikb_btn("💸 Pending Withdraws", callback_data="adm:pending_wds", style="primary"),
@@ -1236,7 +1456,7 @@ async def admin_panel_keyboard() -> InlineKeyboardMarkup:
 
 
 def back_to_admin_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[ikb_btn("⬅️ Back to Admin Panel", callback_data="adm:home", style="primary")]])
+    return InlineKeyboardMarkup([[ikb_btn("⬅️ Back to Admin Panel", callback_data="adm:home", style=btn_style("adm_back"))]])
 
 
 MSG_SLOTS: Dict[str, Tuple[str, Optional[str], str]] = {
@@ -1317,7 +1537,7 @@ def _validate_token_part(field: str, val: str) -> bool:
     if f in ("pas", "pass", "password"):
         return len(v) >= 2
     if f in ("cookies", "cookie"):
-        return ("c_user=" in v and "xs=" in v) or ("sessionid=" in v) or len(v) >= 20
+        return is_valid_cookies_format(v)
     if f in ("2fa", "twofa"):
         return len(v.replace(" ", "")) >= 8
     if f in ("hotmail", "outlook", "fr_outlook", "fr", "recovery", "email", "mail"):
@@ -1378,7 +1598,7 @@ def parse_and_validate_fsub_excel(bio: io.BytesIO, required_format: str) -> Tupl
 
 
 # ==============================================================================
-# BACKGROUND LOOPS (TASK EXPIRY, AUTO-CLOSE TIMER, AUTO PAYMENT PROOF)
+# BACKGROUND SCHEDULER (TASK EXPIRY, AUTO-CLOSE, AUTO PAYMENT PROOF)
 # ==============================================================================
 async def background_scheduler(application: Application) -> None:
     global _SUBS_CACHE
@@ -1390,7 +1610,6 @@ async def background_scheduler(application: Application) -> None:
             now_bd = datetime.datetime.now(BD_TZ)
             hhmm = now_bd.strftime("%H:%M")
 
-            # 1. Task Timeout Auto-Recycle
             timeout_min = int(float(await get_setting("task_timeout_minutes", "15")))
             if timeout_min > 0:
                 expired_uids = [
@@ -1416,18 +1635,16 @@ async def background_scheduler(application: Application) -> None:
                         except Exception:
                             pass
 
-            # 2. Global Bot Auto-Close Timer
             bot_close_at = (await get_setting("bot_auto_close_at", "")).strip()
             if bot_close_at and bot_close_at == hhmm and (await get_setting("bot_active", "1")) == "1":
                 await set_setting("bot_active", "0")
                 await set_setting("bot_auto_close_at", "")
                 for aid in await get_all_admin_ids():
                     try:
-                        await application.bot.send_message(chat_id=aid, text=f"⏰ নির্ধারিত সময় ({hhmm}) হওয়ায় পুরো বট অটোমেটিক বন্ধ (Maintenance) হয়েছে।")
+                        await application.bot.send_message(chat_id=aid, text=f"⏰ নির্ধারিত সময় ({hhmm}) হওয়ায় পুরো বট অটোমেটিক বন্ধ হয়েছে।")
                     except Exception:
                         pass
 
-            # 3. Subcategory Individual Auto-Close Timer
             subs_with_timer = await db.fetchall("SELECT * FROM subcategories WHERE is_active = 1 AND auto_close_at != ''")
             for s in subs_with_timer:
                 if (s.get("auto_close_at") or "").strip() == hhmm:
@@ -1439,7 +1656,6 @@ async def background_scheduler(application: Application) -> None:
                         except Exception:
                             pass
 
-            # 4. Auto Payment Proof Transactions (Optional)
             if (await get_setting("auto_tx_active", "0")) == "1":
                 tx_ch = (await get_setting("auto_tx_channel", "")).strip()
                 interval = int(float(await get_setting("auto_tx_interval", "300")))
@@ -1536,7 +1752,7 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 # ==============================================================================
-# WORK & TASK FLOW (2FA LIVE CODE, HOTMAIL OTP, COOKIES DUP CHECK, REGISTER)
+# WORK & TASK FLOW (0-STEP REGISTER SUPPORT, 2FA LIVE, MAIL OTP LIVE, COOKIES)
 # ==============================================================================
 async def handle_work_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     cats = await get_active_categories()
@@ -1551,6 +1767,18 @@ async def handle_work_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 async def send_next_step_prompt(chat_id: int, context: ContextTypes.DEFAULT_TYPE, task: Dict[str, Any]) -> None:
     steps = task["steps"]
     idx = task["step_idx"]
+    if not steps or idx >= len(steps):
+        kb_rows = [[kb_btn("✅ Account Register", style="success")], [kb_btn("❌ Cancel", style=btn_style("cancel"))]]
+        msg = await context.bot.send_message(
+            chat_id=chat_id,
+            text="📌 কাজ শেষ হলে নিচের <b>✅ Account Register</b> বাটনে চাপ দিয়ে অ্যাডমিন প্যানেলে জমা দিন:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=ReplyKeyboardMarkup(kb_rows, resize_keyboard=True),
+        )
+        task["msg_ids"].append(msg.message_id)
+        task["awaiting_register"] = True
+        return
+
     step = steps[idx]
     kb_rows = [[kb_btn(f"🔑 {step['name']}", style=btn_style("work_step"))]]
     if step.get("validator") in ("hotmail_token", "hotmail_stock_otp"):
@@ -1567,122 +1795,9 @@ async def send_next_step_prompt(chat_id: int, context: ContextTypes.DEFAULT_TYPE
     task["awaiting_button"] = True
 
 
-async def handle_task_text(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> bool:
-    task = context.user_data.get("active_task")
-    if not task:
-        return False
-
+async def finalize_user_work_submission(update: Update, context: ContextTypes.DEFAULT_TYPE, task: Dict[str, Any]) -> None:
     uid = update.effective_user.id
     chat_id = update.effective_chat.id
-    task["msg_ids"].append(update.message.message_id)
-
-    if text in ("❌ Cancel", "Cancel"):
-        ACTIVE_TASKS.pop(uid, None)
-        await release_task_resources(task, uid)
-        log_activity_bg(uid, "CANCEL_TASK", f"Cancelled @{task['gen_username']}")
-        for mid in task["msg_ids"]:
-            try:
-                await context.bot.delete_message(chat_id=chat_id, message_id=mid)
-            except Exception:
-                pass
-        context.user_data.pop("active_task", None)
-        context.user_data.pop("nav", None)
-        await update.message.reply_text(
-            f"🗑️ Cancelled. Username <code>{task['gen_username']}</code> returned to pool.",
-            parse_mode=ParseMode.HTML,
-            reply_markup=await main_keyboard(uid),
-        )
-        return True
-
-    # Live Hotmail OTP Check inside task
-    if text == "📩 Get Hotmail Code":
-        hm_token = task.get("hotmail_token_val") or task.get("collected", {}).get("Hotmail OTP") or task.get("collected", {}).get("Hotmail Set")
-        if not hm_token:
-            m = await update.message.reply_text("⚠️ প্রথমে Hotmail ফুল টোকেন (`email|pass|token|client_id`) সাবমিট করুন অথবা স্টক থেকে মেইল নিন।", parse_mode=ParseMode.HTML)
-            task["msg_ids"].append(m.message_id)
-            return True
-        wait_m = await update.message.reply_text("⏳ ইনবক্স চেক করা হচ্ছে...")
-        ok, code, info_msg = await fetch_hotmail_otp(hm_token)
-        if ok and code:
-            await wait_m.edit_text(f"📩 <b>Hotmail OTP Code:</b> <code>{code}</code>\n(ট্যাপ করে কপি করুন)", parse_mode=ParseMode.HTML)
-        else:
-            await wait_m.edit_text(f"❌ {info_msg}")
-        task["msg_ids"].append(wait_m.message_id)
-        return True
-
-    steps = task["steps"]
-    idx = task["step_idx"]
-    current_step = steps[idx]
-    btn_label = f"🔑 {current_step['name']}"
-
-    if task.get("awaiting_button"):
-        if text in (btn_label, current_step["name"]):
-            task["awaiting_button"] = False
-            # If this step is hotmail_stock_otp, assign a Hotmail from stock automatically
-            if current_step.get("validator") == "hotmail_stock_otp" and not task.get("hotmail_token_val"):
-                hm_row = await acquire_hotmail_from_stock(uid, context.bot)
-                if hm_row:
-                    task["hotmail_stock_id"] = hm_row["id"]
-                    task["hotmail_token_val"] = hm_row["raw_token"]
-                    pmsg = await update.message.reply_text(
-                        f"📧 <b>আপনার জন্য Hotmail:</b> <code>{hm_row['email']}</code>\n\n"
-                        f"অ্যাকাউন্টে এই ইমেইলটি বসিয়ে কোড পাঠান, তারপর নিচের <b>📩 Get Hotmail Code</b> বাটনে চাপ দিন অথবা কোড পাওয়ার পর এখানে <code>done</code> লিখুন:",
-                        parse_mode=ParseMode.HTML,
-                    )
-                    task["msg_ids"].append(pmsg.message_id)
-                    return True
-            pmsg = await update.message.reply_text(current_step["prompt"], parse_mode=ParseMode.HTML)
-            task["msg_ids"].append(pmsg.message_id)
-            return True
-        wmsg = await update.message.reply_text("⚠️ অনুগ্রহ করে নিচের বাটনে ট্যাপ করে বর্তমান ধাপটি শেষ করুন অথবা ❌ Cancel করুন।")
-        task["msg_ids"].append(wmsg.message_id)
-        return True
-
-    val_type = current_step.get("validator", "text")
-    ok, err_msg, fingerprint = await validate_step_input(val_type, text)
-    if not ok:
-        emsg = await update.message.reply_text(err_msg, parse_mode=ParseMode.HTML)
-        task["msg_ids"].append(emsg.message_id)
-        return True
-
-    # Instant 2FA code generation when user submits 2FA key
-    if val_type in ("2fa", "2fa_generate"):
-        otp, rem, _ = await fetch_2fa_code(text)
-        if otp:
-            cmsg = await update.message.reply_text(
-                f"🔐 <b>আপনার 2FA কোড:</b> <code>{otp}</code> (সময় বাকি: {rem}s)",
-                parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup([[ikb_btn("🔄 Refresh 2FA Code", callback_data=f"totp_ref:{text.strip()[:40]}", style="primary")]]),
-            )
-            task["msg_ids"].append(cmsg.message_id)
-
-    # Instant Hotmail OTP fetch if user pasted a Hotmail token
-    if val_type == "hotmail_token":
-        task["hotmail_token_val"] = text.strip()
-        task["token_fingerprint"] = fingerprint
-        ok_otp, otp_code, _ = await fetch_hotmail_otp(text.strip(), retries=1)
-        if ok_otp and otp_code:
-            omsg = await update.message.reply_text(f"📩 <b>Hotmail Latest Code:</b> <code>{otp_code}</code>", parse_mode=ParseMode.HTML)
-            task["msg_ids"].append(omsg.message_id)
-
-    # Save Cookies hash to prevent global duplicates
-    if val_type == "cookies" and fingerprint:
-        now_str = datetime.datetime.now(BD_TZ).strftime("%Y-%m-%d %H:%M:%S")
-        await db.execute(
-            "INSERT INTO used_cookies (cookie_hash, user_id, created_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING"
-            if db.use_pg
-            else "INSERT OR IGNORE INTO used_cookies (cookie_hash, user_id, created_at) VALUES (?, ?, ?)",
-            (fingerprint, uid, now_str),
-        )
-
-    task["collected"][current_step["name"]] = text.strip()
-    task["step_idx"] += 1
-
-    if task["step_idx"] < len(steps):
-        await send_next_step_prompt(chat_id, context, task)
-        return True
-
-    # All steps finished -> Submit to Admin Panel!
     ACTIVE_TASKS.pop(uid, None)
     for mid in task["msg_ids"]:
         try:
@@ -1717,7 +1832,6 @@ async def handle_task_text(update: Update, context: ContextTypes.DEFAULT_TYPE, t
         ),
     )
 
-    # Check if Subcategory Max Total Limit reached -> Auto-close!
     sub_meta = await db.fetchone("SELECT * FROM subcategories WHERE id = ?", (task["sub_id"],))
     if sub_meta and int(sub_meta.get("max_total_limit") or 0) > 0:
         cnt_row = await db.fetchone(
@@ -1731,7 +1845,7 @@ async def handle_task_text(update: Update, context: ContextTypes.DEFAULT_TYPE, t
                 try:
                     await context.bot.send_message(
                         chat_id=aid,
-                        text=f"🛑 <b>Work Limit Reached!</b>\n<b>{sub_meta['name']}</b> কাজের সর্বোচ্চ লিমিট ({sub_meta['max_total_limit']}টি) পূর্ণ হওয়ায় কাজটি অটোমেটিক বন্ধ হয়েছে।",
+                        text=f"🛑 <b>Work Limit Reached!</b>\n<b>{sub_meta['name']}</b> কাজের লিমিট ({sub_meta['max_total_limit']}টি) পূর্ণ হওয়ায় কাজটি বন্ধ হয়েছে।",
                         parse_mode=ParseMode.HTML,
                     )
                 except Exception:
@@ -1742,7 +1856,7 @@ async def handle_task_text(update: Update, context: ContextTypes.DEFAULT_TYPE, t
     context.user_data.pop("active_task", None)
     await context.bot.send_message(
         chat_id=chat_id,
-        text="✅ Account Registered & Submitted! আপনার কাজ অ্যাডমিন প্যানেলে পাঠানো হয়েছে।",
+        text="✅ Account Registered! আপনার কাজ অ্যাডমিন প্যানেলে পাঠানো হয়েছে।",
         reply_markup=ret_kb,
     )
 
@@ -1759,10 +1873,7 @@ async def handle_task_text(update: Update, context: ContextTypes.DEFAULT_TYPE, t
         f"📂 কাজ: {task['sub_name']} (৳{task['rate']:.0f})\n"
         f"📦 মোট Pending: <b>{pending_cnt}টি</b>"
     )
-    existing_notifs = await db.fetchall(
-        "SELECT * FROM work_admin_notifs WHERE user_id = ? AND sub_id = ?",
-        (uid, sub_id_for_btn),
-    )
+    existing_notifs = await db.fetchall("SELECT * FROM work_admin_notifs WHERE user_id = ? AND sub_id = ?", (uid, sub_id_for_btn))
     if existing_notifs:
         for n in existing_notifs:
             try:
@@ -1790,11 +1901,139 @@ async def handle_task_text(update: Update, context: ContextTypes.DEFAULT_TYPE, t
                 )
             except Exception:
                 pass
+
+
+async def handle_task_text(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> bool:
+    task = context.user_data.get("active_task")
+    if not task:
+        return False
+
+    uid = update.effective_user.id
+    chat_id = update.effective_chat.id
+    task["msg_ids"].append(update.message.message_id)
+
+    if text in ("❌ Cancel", "Cancel"):
+        ACTIVE_TASKS.pop(uid, None)
+        await release_task_resources(task, uid)
+        log_activity_bg(uid, "CANCEL_TASK", f"Cancelled @{task['gen_username']}")
+        for mid in task["msg_ids"]:
+            try:
+                await context.bot.delete_message(chat_id=chat_id, message_id=mid)
+            except Exception:
+                pass
+        context.user_data.pop("active_task", None)
+        context.user_data.pop("nav", None)
+        await update.message.reply_text(
+            f"🗑️ Cancelled. Username <code>{task['gen_username']}</code> returned to pool.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=await main_keyboard(uid),
+        )
+        return True
+
+    if task.get("awaiting_register") and text == "✅ Account Register":
+        await finalize_user_work_submission(update, context, task)
+        return True
+
+    if text == "📩 Get Hotmail Code":
+        hm_token = task.get("hotmail_token_val") or task.get("collected", {}).get("Hotmail OTP") or task.get("collected", {}).get("Hotmail Set")
+        if not hm_token:
+            m = await update.message.reply_text("⚠️ প্রথমে মেইল ফুল টোকেন সাবমিট করুন অথবা স্টক থেকে মেইল নিন।")
+            task["msg_ids"].append(m.message_id)
+            return True
+        wait_m = await update.message.reply_text("⏳ ইনবক্স চেক করা হচ্ছে...")
+        res = await fetch_hotmail_otp_details(hm_token, retries=2)
+        key = await start_live_updater(context.bot, "mail", hm_token, chat_id, wait_m.message_id)
+        await wait_m.edit_text(
+            build_live_mail_text(res, live_on=True),
+            parse_mode=ParseMode.HTML,
+            reply_markup=build_live_mail_kb(key, res.get("code"), live_on=True),
+        )
+        task["msg_ids"].append(wait_m.message_id)
+        return True
+
+    steps = task["steps"]
+    idx = task["step_idx"]
+    current_step = steps[idx]
+    btn_label = f"🔑 {current_step['name']}"
+
+    if task.get("awaiting_button"):
+        if text in (btn_label, current_step["name"]):
+            task["awaiting_button"] = False
+            if current_step.get("validator") == "hotmail_stock_otp" and not task.get("hotmail_token_val"):
+                req_mtype = current_step.get("mail_type") or None
+                hm_row = await acquire_hotmail_from_stock(uid, context.bot, mail_type=req_mtype)
+                if hm_row:
+                    task["hotmail_stock_id"] = hm_row["id"]
+                    task["hotmail_token_val"] = hm_row["raw_token"]
+                    pmsg = await update.message.reply_text(
+                        f"📧 <b>আপনার জন্য Mail:</b> <code>{hm_row['email']}</code>\n\n"
+                        f"অ্যাকাউন্টে ইমেইলটি বসিয়ে কোড পাঠান, তারপর নিচের <b>📩 Get Hotmail Code</b> বাটনে চাপ দিন অথবা হয়ে গেলে <code>done</code> লিখুন:",
+                        parse_mode=ParseMode.HTML,
+                    )
+                    task["msg_ids"].append(pmsg.message_id)
+                    return True
+            pmsg = await update.message.reply_text(current_step["prompt"], parse_mode=ParseMode.HTML)
+            task["msg_ids"].append(pmsg.message_id)
+            return True
+        wmsg = await update.message.reply_text("⚠️ নিচের বাটনে ট্যাপ করে বর্তমান ধাপটি শেষ করুন অথবা ❌ Cancel করুন।")
+        task["msg_ids"].append(wmsg.message_id)
+        return True
+
+    val_type = current_step.get("validator", "text")
+    req_mtype = current_step.get("mail_type", "any")
+    ok, err_msg, fingerprint = await validate_step_input(val_type, text, required_mail_type=req_mtype)
+    if not ok:
+        emsg = await update.message.reply_text(err_msg, parse_mode=ParseMode.HTML)
+        task["msg_ids"].append(emsg.message_id)
+        return True
+
+    if val_type in ("2fa", "2fa_generate"):
+        otp, rem, _ = await fetch_2fa_code(text)
+        if otp:
+            cmsg = await update.message.reply_text("⏳ 2FA লোড হচ্ছে...")
+            key = await start_live_updater(context.bot, "2fa", text.strip(), chat_id, cmsg.message_id)
+            await cmsg.edit_text(
+                build_live_2fa_text(text.strip(), otp, rem, live_on=True),
+                parse_mode=ParseMode.HTML,
+                reply_markup=build_live_2fa_kb(key, otp, live_on=True),
+            )
+            task["msg_ids"].append(cmsg.message_id)
+
+    if val_type == "hotmail_token":
+        task["hotmail_token_val"] = text.strip()
+        task["token_fingerprint"] = fingerprint
+        omsg = await update.message.reply_text("⏳ মেইল ইনবক্স চেক করা হচ্ছে...")
+        res = await fetch_hotmail_otp_details(text.strip(), retries=1)
+        key = await start_live_updater(context.bot, "mail", text.strip(), chat_id, omsg.message_id)
+        await omsg.edit_text(
+            build_live_mail_text(res, live_on=True),
+            parse_mode=ParseMode.HTML,
+            reply_markup=build_live_mail_kb(key, res.get("code"), live_on=True),
+        )
+        task["msg_ids"].append(omsg.message_id)
+
+    if val_type == "cookies" and fingerprint:
+        now_str = datetime.datetime.now(BD_TZ).strftime("%Y-%m-%d %H:%M:%S")
+        await db.execute(
+            "INSERT INTO used_cookies (cookie_hash, user_id, created_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING"
+            if db.use_pg
+            else "INSERT OR IGNORE INTO used_cookies (cookie_hash, user_id, created_at) VALUES (?, ?, ?)",
+            (fingerprint, uid, now_str),
+        )
+
+    task["collected"][current_step["name"]] = text.strip()
+    task["step_idx"] += 1
+
+    if task["step_idx"] < len(steps):
+        await send_next_step_prompt(chat_id, context, task)
+        return True
+
+    await finalize_user_work_submission(update, context, task)
     return True
 
 
 # ==============================================================================
-# USER MENU HANDLERS
+# USER MENU HANDLERS (BALANCE + HISTORY INSIDE BALANCE, REFERRAL, WITHDRAW)
 # ==============================================================================
 async def handle_balance(update: Update) -> None:
     uid = update.effective_user.id
@@ -1817,7 +2056,12 @@ async def handle_balance(update: Update) -> None:
         .replace("{completed}", str(u["completed_jobs"]))
         .replace("{in_review}", str(in_review))
     )
-    await reply_with_optional_photo(update.message, text, "photo_balance")
+    hist_kb = InlineKeyboardMarkup([
+        [ikb_btn("⏳ চলমান সাবমিশন (Live)", callback_data="uhist:live", style="primary")],
+        [ikb_btn("📜 অতীতের সব সাবমিশন", callback_data="uhist:all", style="primary")],
+        [ikb_btn("💸 উইথড্র হিস্ট্রি", callback_data="uhist:wd", style="primary")],
+    ])
+    await reply_with_optional_photo(update.message, text, "photo_balance", reply_markup=hist_kb)
 
 
 async def handle_referral(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1894,9 +2138,15 @@ async def handle_guide_menu(update: Update) -> None:
 # ==============================================================================
 async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-    await query.answer()
     data = query.data
     uid = query.from_user.id
+
+    if data.startswith("copy_fb:"):
+        val = data.split(":", 1)[1]
+        await query.answer(f"কপি করার জন্য: {val}", show_alert=True)
+        return
+
+    await query.answer()
 
     if data == "fjoin:check":
         _FJOIN_OK_CACHE.pop(uid, None)
@@ -1904,21 +2154,106 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await query.edit_message_text("✅ ধন্যবাদ! চ্যানেল জয়েন ভেরিফাই হয়েছে। এখন /start দিন।")
         return
 
-    if data.startswith("totp_ref:"):
-        secret = data.split(":", 1)[1]
-        otp, rem, err = await fetch_2fa_code(secret)
-        if otp:
+    if data.startswith("live_off:"):
+        key = data.split(":", 1)[1]
+        meta = LIVE_META.get(key)
+        if meta:
+            meta["on"] = False
+            if meta["kind"] == "mail":
+                res = await fetch_hotmail_otp_details(meta["val"], retries=1)
+                txt = build_live_mail_text(res, live_on=False)
+                kb = build_live_mail_kb(key, res.get("code"), live_on=False)
+            else:
+                otp, rem, _ = await fetch_2fa_code(meta["val"])
+                txt = build_live_2fa_text(meta["val"], otp or "000000", rem, live_on=False)
+                kb = build_live_2fa_kb(key, otp or "000000", live_on=False)
             try:
-                await query.edit_message_text(
-                    f"🔐 <b>আপনার লাইভ 2FA কোড:</b> <code>{otp}</code> (সময় বাকি: {rem}s)",
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=InlineKeyboardMarkup([[ikb_btn("🔄 Refresh 2FA Code", callback_data=f"totp_ref:{secret}", style="primary")]]),
-                )
+                await query.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=kb)
             except Exception:
                 pass
-        else:
-            await query.answer(err or "Error", show_alert=True)
         return
+
+    if data.startswith("live_ref:"):
+        key = data.split(":", 1)[1]
+        meta = LIVE_META.get(key)
+        if meta:
+            is_on = bool(meta.get("on"))
+            if meta["kind"] == "mail":
+                res = await fetch_hotmail_otp_details(meta["val"], retries=1)
+                txt = build_live_mail_text(res, live_on=is_on)
+                kb = build_live_mail_kb(key, res.get("code"), live_on=is_on)
+            else:
+                otp, rem, _ = await fetch_2fa_code(meta["val"])
+                txt = build_live_2fa_text(meta["val"], otp or "000000", rem, live_on=is_on)
+                kb = build_live_2fa_kb(key, otp or "000000", live_on=is_on)
+            try:
+                await query.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=kb)
+            except Exception:
+                pass
+        return
+
+    # User History inside Balance
+    if data.startswith("uhist:"):
+        htype = data.split(":")[1]
+        back_kb = InlineKeyboardMarkup([[ikb_btn("⬅️ Balance-এ ফিরুন", callback_data="uhist:back", style="primary")]])
+        if htype == "back":
+            u = await ensure_user(update)
+            u_rate = float(await get_setting("usdt_rate", "124"))
+            usdt_bal = (u["balance"] / u_rate) if u_rate > 0 else 0.0
+            in_review = (await db.fetchone("SELECT COUNT(*) AS cnt FROM submissions WHERE user_id = ? AND status IN ('pending', 'received')", (uid,)))["cnt"]
+            btpl = await get_setting("msg_bal", "💰 <b>Balance:</b> ৳{balance}")
+            text = (
+                btpl.replace("{balance}", f"{u['balance']:.2f}")
+                .replace("{usdt_bal}", f"{usdt_bal:.2f}")
+                .replace("{pending}", f"{u['pending_withdraw']:.2f}")
+                .replace("{income}", f"{u['total_income']:.2f}")
+                .replace("{completed}", str(u["completed_jobs"]))
+                .replace("{in_review}", str(in_review))
+            )
+            hist_kb = InlineKeyboardMarkup([
+                [ikb_btn("⏳ চলমান সাবমিশন (Live)", callback_data="uhist:live", style="primary")],
+                [ikb_btn("📜 অতীতের সব সাবমিশন", callback_data="uhist:all", style="primary")],
+                [ikb_btn("💸 উইথড্র হিস্ট্রি", callback_data="uhist:wd", style="primary")],
+            ])
+            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=hist_kb)
+            return
+        elif htype == "live":
+            subs = await db.fetchall("SELECT * FROM submissions WHERE user_id = ? AND status IN ('pending', 'received') ORDER BY id DESC LIMIT 15", (uid,))
+            fsubs = await db.fetchall("SELECT * FROM file_submissions WHERE user_id = ? AND status IN ('pending', 'received') ORDER BY id DESC LIMIT 10", (uid,))
+            if not subs and not fsubs:
+                await query.edit_message_text("⏳ বর্তমানে আপনার কোনো চলমান কাজ বা ফাইল রিভিউতে নেই।", reply_markup=back_kb)
+                return
+            lines = ["⏳ <b>চলমান সাবমিশন (Live):</b>\n"]
+            for s in subs:
+                st = "🟡 পেন্ডিং" if s["status"] == "pending" else "🟠 রিসিভড (রিভিউতে)"
+                lines.append(f"• Work #{s['id']} ({s['subcategory_name']}) — {st}")
+            for fs in fsubs:
+                st = "🟡 পেন্ডিং" if fs["status"] == "pending" else "🟠 রিসিভড"
+                lines.append(f"• File #{fs['id']} ({fs['category_name']} - {fs['total_rows']}টি) — {st}")
+            await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=back_kb)
+            return
+        elif htype == "all":
+            subs = await db.fetchall("SELECT * FROM submissions WHERE user_id = ? ORDER BY id DESC LIMIT 15", (uid,))
+            if not subs:
+                await query.edit_message_text("📜 কোনো অতীত সাবমিশন পাওয়া যায়নি।", reply_markup=back_kb)
+                return
+            lines = ["📜 <b>সর্বশেষ ১৫টি সাবমিশন:</b>\n"]
+            for s in subs:
+                st_map = {"pending": "🟡 পেন্ডিং", "received": "🟠 রিভিউতে", "approved": "🟢 অ্যাপ্রুভ", "rejected": "🔴 রিজেক্ট"}
+                lines.append(f"• #{s['id']} | {s['subcategory_name']} | <code>{s['gen_username']}</code> | {st_map.get(s['status'], s['status'])}")
+            await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=back_kb)
+            return
+        elif htype == "wd":
+            wds = await db.fetchall("SELECT * FROM withdrawals WHERE user_id = ? ORDER BY id DESC LIMIT 15", (uid,))
+            if not wds:
+                await query.edit_message_text("💸 কোনো উইথড্র হিস্ট্রি পাওয়া যায়নি।", reply_markup=back_kb)
+                return
+            lines = ["💸 <b>উইথড্র হিস্ট্রি:</b>\n"]
+            for w in wds:
+                st_map = {"pending": "🟡 পেন্ডিং", "paid": "🟢 পেইড", "rejected": "🔴 রিজেক্ট"}
+                lines.append(f"• #{w['id']} | {w['method']} (`{w['account_number']}`) | ৳{w['net_amount']:.0f} | {st_map.get(w['status'], w['status'])}")
+            await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=back_kb)
+            return
 
     if await get_setting("bot_active", "1") != "1" and not await is_admin(uid):
         await query.message.reply_text("🔧 বটের আপডেটের কাজ চলতেছে।")
@@ -2048,84 +2383,109 @@ async def handle_admin_callback(query, context: ContextTypes.DEFAULT_TYPE, data:
         return
 
     # --------------------------------------------------------------------------
-    # ADMIN 2FA, NAME GENERATOR & HOTMAIL OTP TOOL
+    # CONTINUOUS ADMIN 2FA, NAME GENERATOR & HOTMAIL OTP TOOL
     # --------------------------------------------------------------------------
     if action == "gen_tools":
         n_tot = (await db.fetchone("SELECT COUNT(*) AS c FROM name_stock"))["c"]
         n_used = (await db.fetchone("SELECT COUNT(*) AS c FROM name_stock WHERE status = 'used'"))["c"]
-        n_rem = n_tot - n_used
         u_tot = (await db.fetchone("SELECT COUNT(*) AS c FROM username_stock"))["c"]
         u_used = (await db.fetchone("SELECT COUNT(*) AS c FROM username_stock WHERE status = 'used'"))["c"]
-        u_rem = u_tot - u_used
         h_rem = (await db.fetchone("SELECT COUNT(*) AS c FROM hotmail_stock WHERE status = 'available'"))["c"]
 
         kb = [
-            [
-                ikb_btn("👤 Get 1 Name", callback_data="adm:gen_one_name", style="success"),
-                ikb_btn("🆔 Get 1 Username", callback_data="adm:gen_one_uname", style="success"),
-            ],
-            [ikb_btn("🔐 2FA Code Generator", callback_data="adm:adm_2fa_ask", style="primary")],
-            [ikb_btn("📩 Get Hotmail OTP (API)", callback_data="adm:adm_hm_otp_ask", style="primary")],
+            [ikb_btn("👤 Name Generator (Continuous)", callback_data="adm:gen_name_pick", style="success")],
+            [ikb_btn("🆔 Username Generator (Continuous)", callback_data="adm:gen_uname_pick", style="success")],
+            [ikb_btn("🔐 2FA Code Generator (Continuous)", callback_data="adm:adm_2fa_ask", style="primary")],
+            [ikb_btn("📩 Mail OTP Reader (Continuous)", callback_data="adm:adm_hm_otp_ask", style="primary")],
             [ikb_btn("⬅️ Back to Admin Panel", callback_data="adm:home", style="primary")],
         ]
         txt = (
             "🔐 <b>Admin 2FA & Name Generator</b>\n\n"
-            f"👤 <b>Name Stock:</b> মোট {n_tot} | ইউজড {n_used} | বাকি <b>{n_rem}</b>\n"
-            f"🆔 <b>Username Stock:</b> মোট {u_tot} | ইউজড {u_used} | বাকি <b>{u_rem}</b>\n"
-            f"📧 <b>Hotmail Stock বাকি:</b> <b>{h_rem}টি</b>\n\n"
-            "নিচের বাটনে ক্লিক করে এক-এক করে Name/Username বা 2FA/Hotmail কোড নিন:"
+            f"👤 <b>Name Stock:</b> মোট {n_tot} | ইউজড {n_used} | বাকি <b>{n_tot - n_used}</b>\n"
+            f"🆔 <b>Username Stock:</b> মোট {u_tot} | ইউজড {u_used} | বাকি <b>{u_tot - u_used}</b>\n"
+            f"📧 <b>Mail Stock বাকি:</b> <b>{h_rem}টি</b>\n\n"
+            "💡 যেকোনো অপশনে একবার ঢুকলে <b>❌ Cancel</b> না করা পর্যন্ত একের পর এক কোড বা নাম নিতে পারবেন।"
         )
         await query.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb))
         return
 
-    if action == "gen_one_name":
-        row = await db.fetchone("SELECT * FROM name_stock WHERE status = 'available' ORDER BY id ASC LIMIT 1")
-        if row:
-            now_str = datetime.datetime.now(BD_TZ).strftime("%Y-%m-%d %H:%M:%S")
-            await db.execute("UPDATE name_stock SET status = 'used', used_by = ?, used_at = ? WHERE id = ?", (uid, now_str, row["id"]))
-            val = row["full_name"]
-            src = "Uploaded Stock"
-        else:
-            val = f"{random.choice(FIRST_NAMES)} {random.choice(LAST_NAMES)}"
-            src = "Auto Generated (Stock Empty)"
-        n_tot = (await db.fetchone("SELECT COUNT(*) AS c FROM name_stock"))["c"]
-        n_used = (await db.fetchone("SELECT COUNT(*) AS c FROM name_stock WHERE status = 'used'"))["c"]
-        await query.message.reply_text(
-            f"👤 <b>Generated Name:</b> <code>{val}</code>\n📦 Source: {src}\n📊 Used: {n_used}/{n_tot} (Remaining: {n_tot - n_used})",
-            parse_mode=ParseMode.HTML,
-        )
+    if action in ("gen_name_pick", "gen_uname_pick"):
+        kind = "name" if action == "gen_name_pick" else "uname"
+        kb = [
+            [ikb_btn("📦 স্টকের (Uploaded Stock) নেব", callback_data=f"adm:gen_cont:{kind}:stock", style="success")],
+            [ikb_btn("🤖 বটের অটো-জেনারেটেড নেব", callback_data=f"adm:gen_cont:{kind}:auto", style="primary")],
+            [ikb_btn("⬅️ Back", callback_data="adm:gen_tools", style="primary")],
+        ]
+        await query.edit_message_text("কোন সোর্স থেকে একের পর এক নিতে চান?", reply_markup=InlineKeyboardMarkup(kb))
         return
 
-    if action == "gen_one_uname":
-        row = await db.fetchone("SELECT * FROM username_stock WHERE status = 'available' ORDER BY id ASC LIMIT 1")
-        if row:
-            now_str = datetime.datetime.now(BD_TZ).strftime("%Y-%m-%d %H:%M:%S")
-            await db.execute("UPDATE username_stock SET status = 'used', used_by = ?, used_at = ? WHERE id = ?", (uid, now_str, row["id"]))
-            val = row["username"]
-            src = "Uploaded Stock"
-        else:
-            val = f"{random.choice(FIRST_NAMES).lower()}{random.choice(LAST_NAMES).lower()}{random.randint(100,9999)}"
-            src = "Auto Generated (Stock Empty)"
-        u_tot = (await db.fetchone("SELECT COUNT(*) AS c FROM username_stock"))["c"]
-        u_used = (await db.fetchone("SELECT COUNT(*) AS c FROM username_stock WHERE status = 'used'"))["c"]
+    if action == "gen_cont":
+        kind, src_mode = parts[2], parts[3]
+        context.user_data["state"] = f"adm_cont_gen:{kind}:{src_mode}"
+        val, info = await _pop_admin_gen_item(uid, kind, src_mode)
         await query.message.reply_text(
-            f"🆔 <b>Generated Username:</b> <code>{val}</code>\n📦 Source: {src}\n📊 Used: {u_used}/{u_tot} (Remaining: {u_tot - u_used})",
+            f"{info}\n<code>{val}</code>\n\n👇 পরবর্তীটার জন্য নিচের <b>➡️ Next</b> বাটনে চাপুন বা যেকোনো টেক্সট পাঠান (বন্ধ করতে ❌ Cancel):",
             parse_mode=ParseMode.HTML,
+            reply_markup=ReplyKeyboardMarkup([[kb_btn("➡️ Next", style="success"), kb_btn("❌ Cancel", style="danger")]], resize_keyboard=True),
         )
         return
 
     if action == "adm_2fa_ask":
         context.user_data["state"] = "adm_2fa_secret"
-        await query.edit_message_text("🔐 আপনার <b>2FA Secret Key</b> লিখে পাঠান:", parse_mode=ParseMode.HTML, reply_markup=back_to_admin_kb())
+        await query.message.reply_text(
+            "🔐 <b>Continuous 2FA Mode চালু!</b>\nএকটির পর একটি 2FA Key পেস্ট করুন (বন্ধ করতে ❌ Cancel চাপুন):",
+            parse_mode=ParseMode.HTML,
+            reply_markup=ReplyKeyboardMarkup([[kb_btn("❌ Cancel", style="danger")]], resize_keyboard=True),
+        )
         return
 
     if action == "adm_hm_otp_ask":
         context.user_data["state"] = "adm_hm_otp_token"
-        await query.edit_message_text("📩 Hotmail ফুল টোকেন পাঠান (<code>email|password|refresh_token|client_id</code>):", parse_mode=ParseMode.HTML, reply_markup=back_to_admin_kb())
+        await query.message.reply_text(
+            "📩 <b>Continuous Mail OTP Reader চালু!</b>\nযেকোনো Hotmail / Outlook / FR Outlook টোকেন পেস্ট করুন (বন্ধ করতে ❌ Cancel):",
+            parse_mode=ParseMode.HTML,
+            reply_markup=ReplyKeyboardMarkup([[kb_btn("❌ Cancel", style="danger")]], resize_keyboard=True),
+        )
         return
 
     # --------------------------------------------------------------------------
-    # LIVE ACCOUNT CHECKER (FB / IG) IN ADMIN PANEL
+    # EASY WORK REPORT (PASTE APPROVED LIST OR UPLOAD COLORED EXCEL)
+    # --------------------------------------------------------------------------
+    if action == "easy_work_rep":
+        batches = await db.fetchall("SELECT b.*, u.full_name FROM batches b LEFT JOIN users u ON b.user_id = u.user_id WHERE b.status = 'received' ORDER BY b.id DESC LIMIT 15")
+        kb = [
+            [ikb_btn("📤 Upload Colored Excel (.xlsx)", callback_data="adm:upload_report", style="primary")],
+        ]
+        for b in batches:
+            kb.append([ikb_btn(f"✅ Batch #{b['id']} | {b['full_name'] or b['user_id']} ({b['subcategory_name']} - {b['total_count']}টি)", callback_data=f"adm:easy_batch:{b['id']}", style="success")])
+        kb.append([ikb_btn("⬅️ Back to Admin Panel", callback_data="adm:home", style="primary")])
+        await query.edit_message_text(
+            "📤 <b>Easy Work Report</b>\n\n"
+            "নিচ থেকে যে ব্যাচের রিপোর্ট দেবেন তা সিলেক্ট করুন—তারপর শুধু <b>Approved হওয়া UID/Username</b> গুলো দিলেই বট বাকিগুলো অটোমেটিক Red ধরে কালারফুল ফাইল ও ব্যালেন্স পাঠিয়ে দেবে!\n"
+            "অথবা সরাসরি কালার করা `.xlsx` ফাইলও আপলোড করতে পারেন:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(kb),
+        )
+        return
+
+    if action == "easy_batch":
+        bid = int(parts[2])
+        b = await db.fetchone("SELECT * FROM batches WHERE id = ?", (bid,))
+        if not b:
+            return
+        context.user_data["state"] = f"adm_easy_batch_input:{bid}"
+        await query.edit_message_text(
+            f"📋 <b>Batch #{bid}</b> ({b['subcategory_name']} — মোট {b['total_count']}টি)\n\n"
+            f"এবার শুধুমাত্র <b>Approved</b> হওয়া আইডিগুলোর <b>Username বা UID</b> প্রতি লাইনে ১টি করে লিখে পাঠান (অথবা `.txt` / `.xlsx` ফাইল দিন):\n"
+            f"💡 <i>বাকি সব আইডি অটোমেটিক Rejected (লাল) হিসেবে ধরা হবে।</i>\n"
+            f"(সবগুলো রিজেক্ট করতে <code>none</code> লিখুন, সবগুলো অ্যাপ্রুভ করতে <code>all</code> লিখুন)",
+            parse_mode=ParseMode.HTML,
+            reply_markup=back_to_admin_kb(),
+        )
+        return
+
+    # --------------------------------------------------------------------------
+    # LIVE ACCOUNT CHECKER (FB / IG)
     # --------------------------------------------------------------------------
     if action == "live_checker":
         kb = [
@@ -2133,28 +2493,21 @@ async def handle_admin_callback(query, context: ContextTypes.DEFAULT_TYPE, data:
             [ikb_btn("📸 Check Instagram Username", callback_data="adm:chk_ig", style="primary")],
             [ikb_btn("⬅️ Back to Admin Panel", callback_data="adm:home", style="primary")],
         ]
-        await query.edit_message_text(
-            "🔍 <b>Live Account Checker</b>\nএকসাথে একাধিক আইডি (প্রতি লাইনে ১টি) অথবা `.txt` ফাইল দিয়ে লাইভ স্ট্যাটাস চেক করতে পারবেন:",
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup(kb),
-        )
+        await query.edit_message_text("🔍 <b>Live Account Checker</b>\nএকসাথে একাধিক আইডি অথবা `.txt` ফাইল দিয়ে লাইভ স্ট্যাটাস চেক করুন:", parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb))
         return
 
     if action in ("chk_fb", "chk_ig"):
         context.user_data["state"] = f"adm_{action}"
         label = "Facebook UID / Link" if action == "chk_fb" else "Instagram Username"
-        await query.edit_message_text(
-            f"🔍 <b>{label}</b> লিখুন (একসাথে একাধিক চেক করতে প্রতি লাইনে ১টি করে দিন অথবা `.txt` ফাইল পাঠান):",
-            parse_mode=ParseMode.HTML,
-            reply_markup=back_to_admin_kb(),
-        )
+        await query.edit_message_text(f"🔍 <b>{label}</b> লিখুন (প্রতি লাইনে ১টি বা `.txt` ফাইল):", parse_mode=ParseMode.HTML, reply_markup=back_to_admin_kb())
         return
 
     # --------------------------------------------------------------------------
-    # STOCK & GENERATOR MODE MANAGER
+    # STOCK & GENERATOR MODE MANAGER (INCL. 6 MAIL TYPES + MIXED/INDIVIDUAL)
     # --------------------------------------------------------------------------
     if action == "stock_mgr":
         mode = await get_setting("name_gen_mode", "stock_fallback")
+        m_mode = await get_setting("mail_stock_mode", "mixed")
         mode_labels = {
             "auto": "🤖 Auto Generate Only",
             "stock_fallback": "📦 Stock First (Fallback Auto)",
@@ -2168,29 +2521,44 @@ async def handle_admin_callback(query, context: ContextTypes.DEFAULT_TYPE, data:
         h_rem = (await db.fetchone("SELECT COUNT(*) AS c FROM hotmail_stock WHERE status = 'available'"))["c"]
 
         kb = [
-            [ikb_btn(f"🔄 Mode: {mode_labels.get(mode, mode)}", callback_data="adm:toggle_name_mode", style="success")],
+            [ikb_btn(f"🔄 Name Mode: {mode_labels.get(mode, mode)}", callback_data="adm:toggle_name_mode", style="success")],
+            [ikb_btn(f"📧 Mail Mode: {'🔀 Mixed' if m_mode == 'mixed' else MAIL_TYPE_LABELS.get(m_mode, m_mode)}", callback_data="adm:pick_mail_mode", style="success")],
             [
-                ikb_btn(f"➕ Upload Names ({n_rem}/{n_tot})", callback_data="adm:up_stock:name", style="primary"),
-                ikb_btn("🗑 Clear Names", callback_data="adm:clr_stock:name", style="danger"),
+                ikb_btn(f"➕ Names ({n_rem}/{n_tot})", callback_data="adm:up_stock:name", style="primary"),
+                ikb_btn("🗑 Clear", callback_data="adm:clr_stock:name", style="danger"),
             ],
             [
-                ikb_btn(f"➕ Upload Usernames ({u_rem}/{u_tot})", callback_data="adm:up_stock:uname", style="primary"),
-                ikb_btn("🗑 Clear Usernames", callback_data="adm:clr_stock:uname", style="danger"),
+                ikb_btn(f"➕ Usernames ({u_rem}/{u_tot})", callback_data="adm:up_stock:uname", style="primary"),
+                ikb_btn("🗑 Clear", callback_data="adm:clr_stock:uname", style="danger"),
             ],
             [
-                ikb_btn(f"➕ Upload Hotmails ({h_rem}/{h_tot})", callback_data="adm:up_stock:hotmail", style="primary"),
-                ikb_btn("🗑 Clear Hotmails", callback_data="adm:clr_stock:hotmail", style="danger"),
+                ikb_btn(f"➕ Mail Stock ({h_rem}/{h_tot})", callback_data="adm:up_stock:hotmail", style="primary"),
+                ikb_btn("🗑 Clear", callback_data="adm:clr_stock:hotmail", style="danger"),
             ],
             [ikb_btn("⬅️ Back to Admin Panel", callback_data="adm:home", style="primary")],
         ]
         await query.edit_message_text(
             "📦 <b>Stock & Generator Mode Manager</b>\n\n"
-            "• <b>Stock First (Fallback Auto):</b> স্টকে থাকলে সেখান থেকে দেবে, শেষ হলে অটো বানাবে।\n"
-            "• <b>Auto Generate Only:</b> সবসময় বট নিজে থেকেই নাম ও ইউজারনেম বানাবে।\n"
-            "• <b>Uploaded Stock Only:</b> শুধুমাত্র আপনার দেওয়া স্টক থেকেই দেবে।",
+            "আপলোড করা মেইলের ধরন (Hotmail, Recovery Hotmail, Outlook, Recovery Outlook, FR Outlook, Recovery FR Outlook) অটো ডিটেক্ট হয়।",
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup(kb),
         )
+        return
+
+    if action == "pick_mail_mode":
+        kb = [[ikb_btn("🔀 Mixed (সব ধরনের মেইল মিক্স করে দেবে)", callback_data="adm:set_mail_mode:mixed", style="success")]]
+        for k, lbl in MAIL_TYPE_LABELS.items():
+            if k == "any":
+                continue
+            cnt = (await db.fetchone("SELECT COUNT(*) AS c FROM hotmail_stock WHERE status = 'available' AND mail_type = ?", (k,)))["c"]
+            kb.append([ikb_btn(f"{lbl} (বাকি: {cnt}টি)", callback_data=f"adm:set_mail_mode:{k}", style="primary")])
+        kb.append([ikb_btn("⬅️ Back", callback_data="adm:stock_mgr", style="primary")])
+        await query.edit_message_text("📧 স্টক থেকে কোন ধরনের মেইল যাবে তা সিলেক্ট করুন:", reply_markup=InlineKeyboardMarkup(kb))
+        return
+
+    if action == "set_mail_mode":
+        await set_setting("mail_stock_mode", parts[2])
+        await handle_admin_callback(query, context, "adm:stock_mgr")
         return
 
     if action == "toggle_name_mode":
@@ -2205,9 +2573,9 @@ async def handle_admin_callback(query, context: ContextTypes.DEFAULT_TYPE, data:
         stype = parts[2]
         context.user_data["state"] = f"adm_up_stock:{stype}"
         hints = {
-            "name": "👤 প্রতি লাইনে ১টি করে <b>Name</b> লিখে পাঠান অথবা `.txt` ফাইল আপলোড করুন:",
-            "uname": "🆔 প্রতি লাইনে ১টি করে <b>Username</b> লিখে পাঠান অথবা `.txt` ফাইল আপলোড করুন:",
-            "hotmail": "📧 প্রতি লাইনে ১টি করে <code>email|password|refresh_token|client_id</code> পাঠান অথবা `.txt` ফাইল দিন:",
+            "name": "👤 প্রতি লাইনে ১টি করে <b>Name</b> লিখে পাঠান অথবা `.txt` ফাইল দিন:",
+            "uname": "🆔 প্রতি লাইনে ১টি করে <b>Username</b> লিখে পাঠান অথবা `.txt` ফাইল দিন:",
+            "hotmail": "📧 প্রতি লাইনে ১টি করে <code>email|password|refresh_token|client_id[|recovery]</code> পাঠান অথবা `.txt` ফাইল দিন:",
         }
         await query.edit_message_text(hints[stype], parse_mode=ParseMode.HTML, reply_markup=back_to_admin_kb())
         return
@@ -2221,7 +2589,7 @@ async def handle_admin_callback(query, context: ContextTypes.DEFAULT_TYPE, data:
         return
 
     # --------------------------------------------------------------------------
-    # TIMERS & AUTO-CLOSE MANAGER
+    # TIMERS & AUTO-CLOSE
     # --------------------------------------------------------------------------
     if action == "timer_mgr":
         t_min = await get_setting("task_timeout_minutes", "15")
@@ -2231,11 +2599,7 @@ async def handle_admin_callback(query, context: ContextTypes.DEFAULT_TYPE, data:
             [ikb_btn(f"⏰ Global Bot Auto-Close: {b_close}", callback_data="adm:set_bot_autoclose", style="primary")],
             [ikb_btn("⬅️ Back to Admin Panel", callback_data="adm:home", style="primary")],
         ]
-        await query.edit_message_text(
-            "⏱ <b>Timers & Auto-Close Settings</b>\nইন্ডিভিজুয়াল কাজের টাইমার ও লিমিট <b>Work & Steps</b> থেকে সেট করতে পারবেন।",
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup(kb),
-        )
+        await query.edit_message_text("⏱ <b>Timers & Auto-Close Settings</b>", parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb))
         return
 
     if action == "set_task_timeout":
@@ -2245,7 +2609,7 @@ async def handle_admin_callback(query, context: ContextTypes.DEFAULT_TYPE, data:
 
     if action == "set_bot_autoclose":
         context.user_data["state"] = "adm_set_bot_autoclose"
-        await query.edit_message_text("বাংলাদেশ সময় (২৪ ঘণ্টা ফরম্যাট, যেমন: <code>23:30</code> বা বন্ধ করতে <code>off</code>) লিখুন:", parse_mode=ParseMode.HTML, reply_markup=back_to_admin_kb())
+        await query.edit_message_text("বাংলাদেশ সময় (যেমন: <code>23:30</code> বা <code>off</code>) লিখুন:", parse_mode=ParseMode.HTML, reply_markup=back_to_admin_kb())
         return
 
     # --------------------------------------------------------------------------
@@ -2255,7 +2619,7 @@ async def handle_admin_callback(query, context: ContextTypes.DEFAULT_TYPE, data:
         sw = await get_btn_switches()
         lbls = await get_main_btn_labels()
         kb = []
-        for k in ("work", "fsub", "bal", "wd", "ref", "sup", "new"):
+        for k in ("work", "fsub", "bal", "wd", "ref", "sup", "new", "ai"):
             is_on = sw.get(k, 1) == 1
             kb.append([
                 ikb_btn(f"{'🟢' if is_on else '🔴'} {lbls.get(k, k)}", callback_data=f"adm:sw_tog:{k}", style="success" if is_on else "danger"),
@@ -2304,16 +2668,11 @@ async def handle_admin_callback(query, context: ContextTypes.DEFAULT_TYPE, data:
             kb.append([ikb_btn("🗑 Remove Photo", callback_data=f"adm:mphoto_del:{skey}", style="danger")])
         kb.append([ikb_btn("⬅️ Back", callback_data="adm:edit_msgs", style="primary")])
         cur_txt = f"\n\n<b>বর্তমান টেক্সট:</b>\n<code>{await get_setting(mkey, '')}</code>" if mkey else ""
-        await query.edit_message_text(
-            f"⚙️ <b>{slabel}</b>\n📷 Photo: <b>{'✅ Set' if has_photo else '❌ None'}</b>{cur_txt}",
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup(kb),
-        )
+        await query.edit_message_text(f"⚙️ <b>{slabel}</b>\n📷 Photo: <b>{'✅ Set' if has_photo else '❌ None'}</b>{cur_txt}", parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb))
         return
 
     if action == "mphoto":
-        skey = parts[2]
-        context.user_data["state"] = f"adm_mphoto:{skey}"
+        context.user_data["state"] = f"adm_mphoto:{parts[2]}"
         await query.edit_message_text("🖼 আপনার ফটো (Photo) এখানে পাঠান:", reply_markup=back_to_admin_kb())
         return
 
@@ -2458,7 +2817,7 @@ async def handle_admin_callback(query, context: ContextTypes.DEFAULT_TYPE, data:
         await query.message.reply_document(
             document=bio,
             filename=f"batch_{batch_id}_user_{target_uid}.xlsx",
-            caption=f"📊 <b>Received!</b> ({len(subs)}টি)\nসবুজ/লাল কালার দিয়ে <b>Work Report (.xlsx)</b> আপলোড করুন।",
+            caption=f"📊 <b>Batch #{batch_id} Received!</b> ({len(subs)}টি)\nচেক শেষে <b>Easy Work Report</b> থেকে Approved লিস্ট দিলেই রিপোর্ট চলে যাবে।",
             parse_mode=ParseMode.HTML,
         )
         try:
@@ -2500,6 +2859,7 @@ async def handle_admin_callback(query, context: ContextTypes.DEFAULT_TYPE, data:
             return
         kb = [
             [ikb_btn("📥 Export .xlsx for Checking", callback_data=f"adm:fsub_export:{fsid}", style="success")],
+            [ikb_btn("✅ Easy Report (Approved UID দিন)", callback_data=f"adm:fsub_easy:{fsid}", style="success")],
             [ikb_btn("📊 Upload Colored Report (.xlsx)", callback_data=f"adm:fsub_rep_cat:{fs['category_id']}", style="primary")],
             [ikb_btn("⬅️ Back", callback_data="adm:pending_fsub", style="primary")],
         ]
@@ -2507,6 +2867,17 @@ async def handle_admin_callback(query, context: ContextTypes.DEFAULT_TYPE, data:
             f"📁 <b>File Submit #{fs['id']}</b>\n👤 UID: <code>{fs['user_id']}</code>\n📂 Category: <b>{fs['category_name']}</b>\n📊 Accounts: {fs['total_rows']}\n⚡ Status: {fs['status']}",
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup(kb),
+        )
+        return
+
+    if action == "fsub_easy":
+        fsid = int(parts[2])
+        context.user_data["state"] = f"adm_easy_fsub_input:{fsid}"
+        await query.edit_message_text(
+            f"📋 <b>File Submit #{fsid} Easy Report</b>\n\n"
+            f"শুধুমাত্র <b>Approved</b> হওয়া UID/Email গুলো প্রতি লাইনে ১টি করে লিখুন (বা `.txt` ফাইল দিন, বা `all`/`none` লিখুন):",
+            parse_mode=ParseMode.HTML,
+            reply_markup=back_to_admin_kb(),
         )
         return
 
@@ -2553,13 +2924,12 @@ async def handle_admin_callback(query, context: ContextTypes.DEFAULT_TYPE, data:
         return
 
     if action == "fsub_rep_cat":
-        cid = parts[2]
-        context.user_data["state"] = f"adm_fsub_report:{cid}"
+        context.user_data["state"] = f"adm_fsub_report:{parts[2]}"
         await query.edit_message_text("📤 সবুজ (Ok) ও লাল (Back) কালার করা <b>.xlsx</b> রিপোর্ট ফাইলটি পাঠান:", parse_mode=ParseMode.HTML, reply_markup=back_to_admin_kb())
         return
 
     # --------------------------------------------------------------------------
-    # WORK & STEPS MANAGER (INCL. LIMIT & AUTO-CLOSE TIMER PER WORK)
+    # WORK & STEPS MANAGER
     # --------------------------------------------------------------------------
     if action == "work_mgr":
         cats = await db.fetchall("SELECT * FROM categories ORDER BY id ASC")
@@ -2592,7 +2962,7 @@ async def handle_admin_callback(query, context: ContextTypes.DEFAULT_TYPE, data:
 
     if action == "cat_ren":
         context.user_data["state"] = f"adm_cat_ren:{parts[2]}"
-        await query.edit_message_text("নতুন নাম লিখুন (যেমন: <code>📸 | Instagram</code> বা শুধু <code>Instagram</code>):", parse_mode=ParseMode.HTML, reply_markup=back_to_admin_kb())
+        await query.edit_message_text("নতুন নাম লিখুন (যেমন: <code>📸 | Instagram</code>):", parse_mode=ParseMode.HTML, reply_markup=back_to_admin_kb())
         return
 
     if action == "cat_tog":
@@ -2621,7 +2991,7 @@ async def handle_admin_callback(query, context: ContextTypes.DEFAULT_TYPE, data:
         sub_id = int(parts[2])
         sub = await db.fetchone("SELECT * FROM subcategories WHERE id = ?", (sub_id,))
         steps = json.loads(sub["steps_json"])
-        step_txt = "\n".join([f"{i+1}. <b>{st['name']}</b> ({st.get('validator','text')})" for i, st in enumerate(steps)]) or "কোনো স্টেপ নেই"
+        step_txt = "\n".join([f"{i+1}. <b>{st['name']}</b> ({st.get('validator','text')} | {st.get('mail_type','any')})" for i, st in enumerate(steps)]) or "⚠️ <b>০টি স্টেপ (সরাসরি Account Register হবে)</b>"
         max_lim = int(sub.get("max_total_limit") or 0)
         d_lim = int(sub.get("daily_user_limit") or 0)
         ac_time = sub.get("auto_close_at") or "OFF"
@@ -2677,27 +3047,34 @@ async def handle_admin_callback(query, context: ContextTypes.DEFAULT_TYPE, data:
 
     if action == "sub_ac":
         context.user_data["state"] = f"adm_sub_ac:{parts[2]}"
-        await query.edit_message_text("এই কাজটি কোন সময়ে অটো-অফ হবে লিখুন (২৪ ঘণ্টা BD টাইম, যেমন: <code>22:00</code> অথবা <code>off</code>):", parse_mode=ParseMode.HTML, reply_markup=back_to_admin_kb())
+        await query.edit_message_text("কোন সময়ে অটো-অফ হবে লিখুন (যেমন: <code>22:00</code> অথবা <code>off</code>):", parse_mode=ParseMode.HTML, reply_markup=back_to_admin_kb())
         return
 
     if action == "step_add_pick":
         sub_id = parts[2]
         kb = [
-            [ikb_btn("🔐 2FA Live Code (2fa_generate)", callback_data=f"adm:step_add:{sub_id}:2fa_generate", style="success")],
-            [ikb_btn("📧 Hotmail Stock + Auto OTP (hotmail_stock_otp)", callback_data=f"adm:step_add:{sub_id}:hotmail_stock_otp", style="success")],
-            [ikb_btn("📩 User Hotmail Token + OTP (hotmail_token)", callback_data=f"adm:step_add:{sub_id}:hotmail_token", style="primary")],
-            [ikb_btn("🍪 Cookies + Dup Check (cookies)", callback_data=f"adm:step_add:{sub_id}:cookies", style="primary")],
-            [ikb_btn("📝 Normal Text (text)", callback_data=f"adm:step_add:{sub_id}:text", style="primary")],
+            [ikb_btn("🔐 2FA Live Code (2fa_generate)", callback_data=f"adm:step_add:{sub_id}:2fa_generate:any", style="success")],
+            [ikb_btn("📧 Mail (User Token + OTP)", callback_data=f"adm:step_mail_pick:{sub_id}:hotmail_token", style="success")],
+            [ikb_btn("📦 Mail (Bot Stock + OTP)", callback_data=f"adm:step_mail_pick:{sub_id}:hotmail_stock_otp", style="primary")],
+            [ikb_btn("🍪 Cookies + Dup Check (cookies)", callback_data=f"adm:step_add:{sub_id}:cookies:any", style="primary")],
+            [ikb_btn("📝 Normal Text (text)", callback_data=f"adm:step_add:{sub_id}:text:any", style="primary")],
             [ikb_btn("⬅️ Back", callback_data=f"adm:sub:{sub_id}", style="primary")],
         ]
         await query.edit_message_text("➕ নতুন স্টেপের ধরন (Type) সিলেক্ট করুন:", reply_markup=InlineKeyboardMarkup(kb))
         return
 
-    if action == "step_add":
+    if action == "step_mail_pick":
         sub_id, vtype = parts[2], parts[3]
-        context.user_data["state"] = f"adm_step_add:{sub_id}:{vtype}"
+        kb = [[ikb_btn(lbl, callback_data=f"adm:step_add:{sub_id}:{vtype}:{mkey}", style="primary")] for mkey, lbl in MAIL_TYPE_LABELS.items()]
+        kb.append([ikb_btn("⬅️ Back", callback_data=f"adm:step_add_pick:{sub_id}", style="primary")])
+        await query.edit_message_text("📧 কোন ধরনের মেইল গ্রহণ করবে তা সিলেক্ট করুন:", reply_markup=InlineKeyboardMarkup(kb))
+        return
+
+    if action == "step_add":
+        sub_id, vtype, mtype = parts[2], parts[3], parts[4]
+        context.user_data["state"] = f"adm_step_add:{sub_id}:{vtype}:{mtype}"
         await query.edit_message_text(
-            f"Type: <code>{vtype}</code>\nএবার <code>Button Name | Prompt Message</code> লিখে পাঠান:\nউদাহরণ: <code>2FA Key | আপনার 2FA Key দিন:</code>",
+            f"Type: <code>{vtype}</code> ({mtype})\nএবার <code>Button Name | Prompt Message</code> লিখে পাঠান:\nউদাহরণ: <code>Outlook OTP | আপনার Outlook টোকেন দিন:</code>",
             parse_mode=ParseMode.HTML,
             reply_markup=back_to_admin_kb(),
         )
@@ -2723,16 +3100,105 @@ async def handle_admin_callback(query, context: ContextTypes.DEFAULT_TYPE, data:
         return
 
     # --------------------------------------------------------------------------
-    # PENDING WITHDRAWS & BALANCE MANAGER
+    # FILE SUBMIT CATEGORIES + INTERACTIVE STEP-BY-STEP FORMAT BUILDER
+    # --------------------------------------------------------------------------
+    if action == "fsub_mgr":
+        cats = await db.fetchall("SELECT * FROM file_submit_categories ORDER BY id ASC")
+        kb = [[ikb_btn(f"{'🟢' if c['is_active'] else '🔴'} {c['name']} (৳{c['rate']:.0f})", callback_data=f"adm:fsub_cat:{c['id']}", style="primary")] for c in cats]
+        kb.append([ikb_btn("➕ Add File Submit Category", callback_data="adm:fsub_add", style="success")])
+        kb.append([ikb_btn("⬅️ Back to Admin Panel", callback_data="adm:home", style="primary")])
+        await query.edit_message_text("📁 <b>File Submit Categories</b>", parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb))
+        return
+
+    if action == "fsub_cat":
+        cid = int(parts[2])
+        c = await db.fetchone("SELECT * FROM file_submit_categories WHERE id = ?", (cid,))
+        kb = [
+            [
+                ikb_btn(f"{'🟢 ON' if c['is_active'] else '🔴 OFF'} Toggle", callback_data=f"adm:fsub_tog:{cid}", style="primary"),
+                ikb_btn("✏️ Rename", callback_data=f"adm:fsub_edit:{cid}:name", style="primary"),
+                ikb_btn("🗑 Delete", callback_data=f"adm:fsub_del:{cid}", style="danger"),
+            ],
+            [
+                ikb_btn(f"🕒 Time: {c['cutoff_time']}", callback_data=f"adm:fsub_edit:{cid}:cutoff_time", style="primary"),
+                ikb_btn(f"৳ Rate: {c['rate']:.0f}", callback_data=f"adm:fsub_edit:{cid}:rate", style="primary"),
+            ],
+            [
+                ikb_btn(f"💲 USDT: {c['usdt_rate']:.4f}", callback_data=f"adm:fsub_edit:{cid}:usdt_rate", style="primary"),
+                ikb_btn(f"📋 Report Col: {c['report_col']}", callback_data=f"adm:fsub_edit:{cid}:report_col", style="primary"),
+            ],
+            [ikb_btn(f"🖍 Format Builder: {c['required_format']}", callback_data=f"adm:fsub_fmt:{cid}", style="success")],
+            [ikb_btn("⬅️ Back", callback_data="adm:fsub_mgr", style="primary")],
+        ]
+        await query.edit_message_text(f"📁 <b>{c['name']}</b>\n• Time: {c['cutoff_time']}\n• Rate: ৳{c['rate']:.0f}\n• Format: <code>{c['required_format']}</code>", parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb))
+        return
+
+    if action == "fsub_fmt":
+        cid = int(parts[2])
+        c = await db.fetchone("SELECT * FROM file_submit_categories WHERE id = ?", (cid,))
+        cur_fmt = c["required_format"] if c else ""
+        fields = ["uid", "email", "password", "2fa", "cookies", "hotmail", "outlook", "fr_outlook"]
+        row_btns = [ikb_btn(f"➕ {f.upper()}", callback_data=f"adm:fsub_fadd:{cid}:{f}", style="primary") for f in fields]
+        kb = [row_btns[i:i+3] for i in range(0, len(row_btns), 3)]
+        kb.append([
+            ikb_btn("🗑 Clear Format", callback_data=f"adm:fsub_fclr:{cid}", style="danger"),
+            ikb_btn("✍️ Custom Type", callback_data=f"adm:fsub_edit:{cid}:required_format", style="primary"),
+        ])
+        kb.append([ikb_btn("⬅️ Back", callback_data=f"adm:fsub_cat:{cid}", style="primary")])
+        await query.edit_message_text(
+            f"🖍 <b>Step-by-Step Format Builder ({c['name']})</b>\n\nবর্তমান ফরম্যাট: <code>{cur_fmt or '(খালি)'}</code>\n\nনিচের বাটনে চাপ দিয়ে ফরম্যাটে ফিল্ড যোগ করুন:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(kb),
+        )
+        return
+
+    if action == "fsub_fadd":
+        cid, fld = int(parts[2]), parts[3]
+        c = await db.fetchone("SELECT required_format FROM file_submit_categories WHERE id = ?", (cid,))
+        cur = (c["required_format"] or "").strip()
+        new_fmt = f"{cur} {fld}".strip() if cur else fld
+        await db.execute("UPDATE file_submit_categories SET required_format = ? WHERE id = ?", (new_fmt, cid))
+        await handle_admin_callback(query, context, f"adm:fsub_fmt:{cid}")
+        return
+
+    if action == "fsub_fclr":
+        cid = int(parts[2])
+        await db.execute("UPDATE file_submit_categories SET required_format = '' WHERE id = ?", (cid,))
+        await handle_admin_callback(query, context, f"adm:fsub_fmt:{cid}")
+        return
+
+    if action == "fsub_tog":
+        cid = int(parts[2])
+        c = await db.fetchone("SELECT is_active FROM file_submit_categories WHERE id = ?", (cid,))
+        await db.execute("UPDATE file_submit_categories SET is_active = ? WHERE id = ?", (0 if c["is_active"] else 1, cid))
+        await handle_admin_callback(query, context, f"adm:fsub_cat:{cid}")
+        return
+
+    if action == "fsub_del":
+        await db.execute("DELETE FROM file_submit_categories WHERE id = ?", (int(parts[2]),))
+        await handle_admin_callback(query, context, "adm:fsub_mgr")
+        return
+
+    if action == "fsub_edit":
+        cid, field = parts[2], parts[3]
+        context.user_data["state"] = f"adm_fsub_edit:{cid}:{field}"
+        await query.edit_message_text(f"<b>{field}</b>-এর নতুন মান লিখে পাঠান:", parse_mode=ParseMode.HTML, reply_markup=back_to_admin_kb())
+        return
+
+    if action == "fsub_add":
+        context.user_data["state"] = "adm_fsub_add"
+        await query.edit_message_text("নতুন File Submit ক্যাটাগরির নাম লিখুন (যেমন: <code>TikTok</code>):", parse_mode=ParseMode.HTML, reply_markup=back_to_admin_kb())
+        return
+
+    # --------------------------------------------------------------------------
+    # PENDING WITHDRAWS, BALANCE, PASSWORD, BUTTONS, GUIDES, USERS, ETC.
     # --------------------------------------------------------------------------
     if action == "pending_wds":
         wds = await db.fetchall("SELECT * FROM withdrawals WHERE status = 'pending' ORDER BY id ASC LIMIT 15")
         if not wds:
             await query.edit_message_text("💸 বর্তমানে কোনো পেন্ডিং উইথড্র রিকোয়েস্ট নেই।", reply_markup=back_to_admin_kb())
             return
-        kb = []
-        for w in wds:
-            kb.append([ikb_btn(f"#{w['id']} | UID {w['user_id']} | ৳{w['net_amount']:.0f} ({w['method']})", callback_data=f"adm:wd_view:{w['id']}", style="primary")])
+        kb = [[ikb_btn(f"#{w['id']} | UID {w['user_id']} | ৳{w['net_amount']:.0f} ({w['method']})", callback_data=f"adm:wd_view:{w['id']}", style="primary")] for w in wds]
         kb.append([ikb_btn("⬅️ Back to Admin Panel", callback_data="adm:home", style="primary")])
         await query.edit_message_text("💸 <b>Pending Withdrawals:</b>", parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb))
         return
@@ -2749,11 +3215,7 @@ async def handle_admin_callback(query, context: ContextTypes.DEFAULT_TYPE, data:
             ],
             [ikb_btn("⬅️ Back", callback_data="adm:pending_wds", style="primary")],
         ])
-        await query.edit_message_text(
-            f"💸 <b>Withdraw #{w['id']}</b>\n👤 UID: <code>{w['user_id']}</code>\n💳 {w['method']}: <code>{w['account_number']}</code>\n💵 পেমেন্ট দিতে হবে: <b>৳{w['net_amount']:.2f}</b>",
-            parse_mode=ParseMode.HTML,
-            reply_markup=kb,
-        )
+        await query.edit_message_text(f"💸 <b>Withdraw #{w['id']}</b>\n👤 UID: <code>{w['user_id']}</code>\n💳 {w['method']}: <code>{w['account_number']}</code>\n💵 পেমেন্ট: <b>৳{w['net_amount']:.2f}</b>", parse_mode=ParseMode.HTML, reply_markup=kb)
         return
 
     if action == "bal_mgr":
@@ -2784,9 +3246,6 @@ async def handle_admin_callback(query, context: ContextTypes.DEFAULT_TYPE, data:
         await query.edit_message_text(prompts[action], parse_mode=ParseMode.HTML, reply_markup=back_to_admin_kb())
         return
 
-    # --------------------------------------------------------------------------
-    # PASSWORD, MAIN BUTTONS, GUIDES, FSUB CATS, USERS, ADMINS, BROADCAST, COLORS
-    # --------------------------------------------------------------------------
     if action == "pwd_mgr":
         cur_pwd = await get_current_password()
         prefix = await get_setting("password_prefix", "succes@")
@@ -2870,60 +3329,6 @@ async def handle_admin_callback(query, context: ContextTypes.DEFAULT_TYPE, data:
     if action == "guide_edit":
         context.user_data["state"] = f"adm_guide_upload:{parts[2]}"
         await query.edit_message_text("টিউটোরিয়াল <b>Video</b> অথবা <b>Text</b> পাঠান:", parse_mode=ParseMode.HTML, reply_markup=back_to_admin_kb())
-        return
-
-    if action == "fsub_mgr":
-        cats = await db.fetchall("SELECT * FROM file_submit_categories ORDER BY id ASC")
-        kb = [[ikb_btn(f"{'🟢' if c['is_active'] else '🔴'} {c['name']} (৳{c['rate']:.0f})", callback_data=f"adm:fsub_cat:{c['id']}", style="primary")] for c in cats]
-        kb.append([ikb_btn("➕ Add File Submit Category", callback_data="adm:fsub_add", style="success")])
-        kb.append([ikb_btn("⬅️ Back to Admin Panel", callback_data="adm:home", style="primary")])
-        await query.edit_message_text("📁 <b>File Submit Categories</b>", parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb))
-        return
-
-    if action == "fsub_cat":
-        cid = int(parts[2])
-        c = await db.fetchone("SELECT * FROM file_submit_categories WHERE id = ?", (cid,))
-        kb = [
-            [
-                ikb_btn(f"{'🟢 ON' if c['is_active'] else '🔴 OFF'} Toggle", callback_data=f"adm:fsub_tog:{cid}", style="primary"),
-                ikb_btn("✏️ Rename", callback_data=f"adm:fsub_edit:{cid}:name", style="primary"),
-                ikb_btn("🗑 Delete", callback_data=f"adm:fsub_del:{cid}", style="danger"),
-            ],
-            [
-                ikb_btn(f"🕒 Time: {c['cutoff_time']}", callback_data=f"adm:fsub_edit:{cid}:cutoff_time", style="primary"),
-                ikb_btn(f"৳ Rate: {c['rate']:.0f}", callback_data=f"adm:fsub_edit:{cid}:rate", style="primary"),
-            ],
-            [
-                ikb_btn(f"💲 USDT: {c['usdt_rate']:.4f}", callback_data=f"adm:fsub_edit:{cid}:usdt_rate", style="primary"),
-                ikb_btn(f"📋 Report Col: {c['report_col']}", callback_data=f"adm:fsub_edit:{cid}:report_col", style="primary"),
-            ],
-            [ikb_btn(f"🖍 Format: {c['required_format']}", callback_data=f"adm:fsub_edit:{cid}:required_format", style="primary")],
-            [ikb_btn("⬅️ Back", callback_data="adm:fsub_mgr", style="primary")],
-        ]
-        await query.edit_message_text(f"📁 <b>{c['name']}</b>\n• Time: {c['cutoff_time']}\n• Rate: ৳{c['rate']:.0f}\n• Format: <code>{c['required_format']}</code>", parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb))
-        return
-
-    if action == "fsub_tog":
-        cid = int(parts[2])
-        c = await db.fetchone("SELECT is_active FROM file_submit_categories WHERE id = ?", (cid,))
-        await db.execute("UPDATE file_submit_categories SET is_active = ? WHERE id = ?", (0 if c["is_active"] else 1, cid))
-        await handle_admin_callback(query, context, f"adm:fsub_cat:{cid}")
-        return
-
-    if action == "fsub_del":
-        await db.execute("DELETE FROM file_submit_categories WHERE id = ?", (int(parts[2]),))
-        await handle_admin_callback(query, context, "adm:fsub_mgr")
-        return
-
-    if action == "fsub_edit":
-        cid, field = parts[2], parts[3]
-        context.user_data["state"] = f"adm_fsub_edit:{cid}:{field}"
-        await query.edit_message_text(f"<b>{field}</b>-এর নতুন মান লিখে পাঠান:", parse_mode=ParseMode.HTML, reply_markup=back_to_admin_kb())
-        return
-
-    if action == "fsub_add":
-        context.user_data["state"] = "adm_fsub_add"
-        await query.edit_message_text("নতুন File Submit ক্যাটাগরির নাম লিখুন (যেমন: <code>TikTok</code>):", parse_mode=ParseMode.HTML, reply_markup=back_to_admin_kb())
         return
 
     if action == "user_dir":
@@ -3072,10 +3477,7 @@ async def handle_admin_callback(query, context: ContextTypes.DEFAULT_TYPE, data:
     if action == "clr_grp":
         gkey = parts[2]
         glabel, items = BTN_COLOR_GROUPS[gkey]
-        kb = [
-            [ikb_btn(f"{style_badge(btn_style(bkey))} {blabel}", callback_data=f"adm:clr_pick:{gkey}:{bkey}", style=btn_style(bkey))]
-            for bkey, blabel in items
-        ]
+        kb = [[ikb_btn(f"{style_badge(btn_style(bkey))} {blabel}", callback_data=f"adm:clr_pick:{gkey}:{bkey}", style=btn_style(bkey))] for bkey, blabel in items]
         kb.append([ikb_btn("⬅️ Back", callback_data="adm:color_mgr", style="primary")])
         await query.edit_message_text(f"🎨 <b>{glabel}</b>", parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb))
         return
@@ -3116,6 +3518,30 @@ async def handle_admin_callback(query, context: ContextTypes.DEFAULT_TYPE, data:
         cur_sup = await get_setting("support_link", "")
         await query.edit_message_text(f"বর্তমান লিংক: {cur_sup}\nনতুন লিংক দিন:", reply_markup=back_to_admin_kb())
         return
+
+
+async def _pop_admin_gen_item(uid: int, kind: str, src_mode: str) -> Tuple[str, str]:
+    now_str = datetime.datetime.now(BD_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    if kind == "name":
+        if src_mode == "stock":
+            row = await db.fetchone("SELECT * FROM name_stock WHERE status = 'available' ORDER BY id ASC LIMIT 1")
+            if row:
+                await db.execute("UPDATE name_stock SET status = 'used', used_by = ?, used_at = ? WHERE id = ?", (uid, now_str, row["id"]))
+                tot = (await db.fetchone("SELECT COUNT(*) AS c FROM name_stock"))["c"]
+                used = (await db.fetchone("SELECT COUNT(*) AS c FROM name_stock WHERE status = 'used'"))["c"]
+                return row["full_name"], f"👤 <b>Stock Name</b> (Used: {used}/{tot} | বাকি: {tot - used})"
+            return "স্টক খালি!", "⚠️ Name Stock শেষ! অটো জেনারেট করতে Auto মোড বেছে নিন:"
+        return f"{random.choice(FIRST_NAMES)} {random.choice(LAST_NAMES)}", "🤖 <b>Auto-Generated Name:</b>"
+    else:
+        if src_mode == "stock":
+            row = await db.fetchone("SELECT * FROM username_stock WHERE status = 'available' ORDER BY id ASC LIMIT 1")
+            if row:
+                await db.execute("UPDATE username_stock SET status = 'used', used_by = ?, used_at = ? WHERE id = ?", (uid, now_str, row["id"]))
+                tot = (await db.fetchone("SELECT COUNT(*) AS c FROM username_stock"))["c"]
+                used = (await db.fetchone("SELECT COUNT(*) AS c FROM username_stock WHERE status = 'used'"))["c"]
+                return row["username"], f"🆔 <b>Stock Username</b> (Used: {used}/{tot} | বাকি: {tot - used})"
+            return "স্টক খালি!", "⚠️ Username Stock শেষ!"
+        return f"{random.choice(FIRST_NAMES).lower()}{random.choice(LAST_NAMES).lower()}{random.randint(100,9999)}", "🤖 <b>Auto-Generated Username:</b>"
 
 
 # ==============================================================================
@@ -3198,7 +3624,6 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         for s in subs:
             sub_lbl = f"{s['name']} • ৳{s['rate']:.0f}"
             if text == sub_lbl:
-                # Check daily user limit
                 d_lim = int(s.get("daily_user_limit") or 0)
                 if d_lim > 0 and not await is_admin(uid):
                     today_str = datetime.datetime.now(BD_TZ).strftime("%Y-%m-%d")
@@ -3211,10 +3636,6 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                         return
 
                 steps = json.loads(s["steps_json"])
-                if not steps:
-                    await update.message.reply_text("❌ এই কাজের কোনো ধাপ সেট করা হয়নি।")
-                    return
-
                 gen_name, gen_username, n_sid, u_sid, err = await acquire_name_and_username(uid, context.bot)
                 if err:
                     await update.message.reply_text(err)
@@ -3222,11 +3643,12 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
                 gen_password = await get_current_password()
                 log_activity_bg(uid, "START_TASK", f"{s['name']} -> @{gen_username}")
+                step_hint = f"নিচের <b>{steps[0]['name']}</b> বাটনে চাপ দিন।" if steps else "কাজ শেষ হলে <b>✅ Account Register</b> বাটনে চাপ দিন।"
                 info_text = (
                     f"👤 Name:- <code>{gen_name}</code>\n"
                     f"🆔 Username:- <code>{gen_username}</code>\n"
                     f"🔐 Password:- <code>{gen_password}</code>\n\n"
-                    f"📱 উপরের টেক্সটে ট্যাপ করে কপি করুন। {c['name']}-এ কাজ করে নিচের <b>{steps[0]['name']}</b> বাটনে চাপ দিন।\n\n"
+                    f"📱 উপরের টেক্সটে ট্যাপ করে কপি করুন। {c['name']}-এ কাজ করে {step_hint}\n\n"
                     f"💰 Rate: ৳{s['rate']:.0f}"
                 )
                 info_msg = await update.message.reply_text(info_text, parse_mode=ParseMode.HTML)
@@ -3245,7 +3667,8 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     "uname_stock_id": u_sid,
                     "started_at": time.time(),
                     "msg_ids": [update.message.message_id, info_msg.message_id],
-                    "awaiting_button": True,
+                    "awaiting_button": bool(steps),
+                    "awaiting_register": not bool(steps),
                 }
                 context.user_data["active_task"] = task
                 ACTIVE_TASKS[uid] = task
@@ -3286,7 +3709,7 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if text in (lbl["ref"], "🎁 My Referral", "My Referral"):
         if not await is_admin(uid) and sw.get("ref", 1) == 0:
-            await update.message.reply_text(notices.get("ref", "⚠️ এই অপশনটি সাময়িকভাবে বন্ধ আছে।"))
+            await update.message.reply_text(notices.get("ref", "⚠️ অপশনটি বন্ধ আছে।"))
             return
         log_activity_bg(uid, "MENU", "My Referral")
         await handle_referral(update, context)
@@ -3305,10 +3728,20 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
     elif text in (lbl["new"], "🆕 I'm New", "🆕 আমি নতুন", "আমি নতুন"):
         if not await is_admin(uid) and sw.get("new", 1) == 0:
-            await update.message.reply_text(notices.get("new", "⚠️ এই অপশনটি সাময়িকভাবে বন্ধ আছে।"))
+            await update.message.reply_text(notices.get("new", "⚠️ অপশনটি বন্ধ আছে।"))
             return
         log_activity_bg(uid, "MENU", "আমি নতুন")
         await handle_guide_menu(update)
+    elif text in (lbl.get("ai", "🤖 AI Assistant"), "🤖 AI Assistant", "AI Assistant"):
+        if not await is_admin(uid) and sw.get("ai", 1) == 0:
+            await update.message.reply_text(notices.get("ai", "⚠️ AI Assistant সাময়িকভাবে বন্ধ আছে।"))
+            return
+        context.user_data["state"] = "user_ai_chat"
+        await update.message.reply_text(
+            "🤖 <b>AI Assistant চালু হয়েছে!</b>\nবট বা কাজ সম্পর্কে আপনার যেকোনো প্রশ্ন লিখুন (বের হতে ❌ Cancel চাপুন):",
+            parse_mode=ParseMode.HTML,
+            reply_markup=ReplyKeyboardMarkup([[kb_btn("❌ Cancel", style="danger")]], resize_keyboard=True),
+        )
     elif text == "⚙️ Admin Panel" and await is_admin(uid):
         await admin_cmd(update, context)
     else:
@@ -3326,6 +3759,19 @@ async def handle_stateful_message(update: Update, context: ContextTypes.DEFAULT_
     uid = update.effective_user.id
     msg = update.message
     text = (msg.text or "").strip()
+
+    if text in ("❌ Cancel", "Cancel") and not state.startswith("adm_emsg:"):
+        context.user_data.pop("state", None)
+        context.user_data.pop("wd_data", None)
+        await msg.reply_text("বাতিল করা হয়েছে।", reply_markup=await main_keyboard(uid))
+        return
+
+    if state == "user_ai_chat":
+        wait_m = await msg.reply_text("🤖 চিন্তা করছি...")
+        bot_name = context.bot.first_name or "Fast Account Bot"
+        ans = await ask_groq_ai(text, bot_name)
+        await wait_m.edit_text(ans)
+        return
 
     if state == "wd_account":
         context.user_data["wd_data"]["account"] = text
@@ -3354,10 +3800,7 @@ async def handle_stateful_message(update: Update, context: ContextTypes.DEFAULT_
         wd_data = context.user_data.pop("wd_data")
         context.user_data.pop("state", None)
 
-        await db.execute(
-            "UPDATE users SET balance = balance - ?, pending_withdraw = pending_withdraw + ? WHERE user_id = ?",
-            (amount, amount, uid),
-        )
+        await db.execute("UPDATE users SET balance = balance - ?, pending_withdraw = pending_withdraw + ? WHERE user_id = ?", (amount, amount, uid))
         invalidate_user_cache(uid)
         now_str = datetime.datetime.now(BD_TZ).strftime("%Y-%m-%d %H:%M:%S")
         wd_id = await db.execute_insert_returning_id(
@@ -3379,12 +3822,7 @@ async def handle_stateful_message(update: Update, context: ContextTypes.DEFAULT_
             try:
                 await context.bot.send_message(
                     chat_id=adm_id,
-                    text=(
-                        f"💸 <b>নতুন উইথড্র রিকোয়েস্ট!</b> \n"
-                        f"👤 {update.effective_user.full_name} (<code>{uid}</code>)\n"
-                        f"💳 {wd_data['method']}: <code>{wd_data['account']}</code>\n"
-                        f"📊 ৳{amount:.2f} - ৳{fee:.2f} = <b>৳{net:.2f}</b>"
-                    ),
+                    text=f"💸 <b>নতুন উইথড্র রিকোয়েস্ট!</b>\n👤 {update.effective_user.full_name} (<code>{uid}</code>)\n💳 {wd_data['method']}: <code>{wd_data['account']}</code>\n📊 ৳{amount:.2f} - ৳{fee:.2f} = <b>৳{net:.2f}</b>",
                     parse_mode=ParseMode.HTML,
                     reply_markup=adm_kb,
                 )
@@ -3393,10 +3831,6 @@ async def handle_stateful_message(update: Update, context: ContextTypes.DEFAULT_
         return
 
     if state.startswith("user_fsub:"):
-        if text in ("❌ Cancel", "Cancel"):
-            context.user_data.pop("state", None)
-            await msg.reply_text("Back to main menu.", reply_markup=await main_keyboard(uid))
-            return
         cat_id = int(state.split(":", 1)[1])
         cat = await db.fetchone("SELECT * FROM file_submit_categories WHERE id = ?", (cat_id,))
         if not cat:
@@ -3448,12 +3882,7 @@ async def handle_stateful_message(update: Update, context: ContextTypes.DEFAULT_
                 await context.bot.send_document(
                     chat_id=adm_id,
                     document=msg.document.file_id,
-                    caption=(
-                        f"📁 <b>New File Submit</b>\n"
-                        f"👤 ইউজার: {update.effective_user.full_name} (<code>{uid}</code>)\n"
-                        f"📂 ক্যাটাগরি: <b>{cat['name']}</b>\n"
-                        f"📊 মোট অ্যাকাউন্ট: <b>{len(parsed_rows)}টি</b>"
-                    ),
+                    caption=f"📁 <b>New File Submit</b>\n👤 {update.effective_user.full_name} (<code>{uid}</code>)\n📂 <b>{cat['name']}</b> | মোট: <b>{len(parsed_rows)}টি</b>",
                     parse_mode=ParseMode.HTML,
                     reply_markup=recv_kb,
                 )
@@ -3465,31 +3894,50 @@ async def handle_stateful_message(update: Update, context: ContextTypes.DEFAULT_
         context.user_data.pop("state", None)
         return
 
-    # --- Admin Stateful Handlers ---
+    # --- Admin Continuous & Stateful Handlers ---
+    if state.startswith("adm_cont_gen:"):
+        _, kind, src_mode = state.split(":", 2)
+        val, info = await _pop_admin_gen_item(uid, kind, src_mode)
+        await msg.reply_text(f"{info}\n<code>{val}</code>", parse_mode=ParseMode.HTML)
+        return
+
     if state == "adm_2fa_secret":
         otp, rem, err = await fetch_2fa_code(text)
-        context.user_data.pop("state", None)
         if otp:
-            await msg.reply_text(
-                f"🔐 <b>Live 2FA Code:</b> <code>{otp}</code> (Remaining: {rem}s)",
+            sent = await msg.reply_text("⏳ 2FA লোড হচ্ছে...")
+            key = await start_live_updater(context.bot, "2fa", text.strip(), msg.chat_id, sent.message_id)
+            await sent.edit_text(
+                build_live_2fa_text(text.strip(), otp, rem, live_on=True),
                 parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup([
-                    [ikb_btn("🔄 Refresh Code", callback_data=f"totp_ref:{text.strip()[:40]}", style="primary")],
-                    [ikb_btn("⬅️ Back to Admin Panel", callback_data="adm:home", style="primary")],
-                ]),
+                reply_markup=build_live_2fa_kb(key, otp, live_on=True),
             )
         else:
-            await msg.reply_text(f"❌ {err}", reply_markup=back_to_admin_kb())
+            await msg.reply_text(f"❌ {err}")
         return
 
     if state == "adm_hm_otp_token":
+        wait_m = await msg.reply_text("⏳ মেইল ইনবক্স চেক করা হচ্ছে...")
+        res = await fetch_hotmail_otp_details(text, retries=1)
+        key = await start_live_updater(context.bot, "mail", text.strip(), msg.chat_id, wait_m.message_id)
+        await wait_m.edit_text(
+            build_live_mail_text(res, live_on=True),
+            parse_mode=ParseMode.HTML,
+            reply_markup=build_live_mail_kb(key, res.get("code"), live_on=True),
+        )
+        return
+
+    if state.startswith("adm_easy_batch_input:"):
+        bid = int(state.split(":")[1])
         context.user_data.pop("state", None)
-        wait_m = await msg.reply_text("⏳ Hotmail ইনবক্স চেক করা হচ্ছে...")
-        ok, code, info_msg = await fetch_hotmail_otp(text)
-        if ok and code:
-            await wait_m.edit_text(f"📩 <b>Hotmail OTP Code:</b> <code>{code}</code>", parse_mode=ParseMode.HTML, reply_markup=back_to_admin_kb())
-        else:
-            await wait_m.edit_text(f"❌ {info_msg}", reply_markup=back_to_admin_kb())
+        approved_set = await _extract_approved_set(msg, text)
+        await process_easy_work_report(msg, context, bid, approved_set)
+        return
+
+    if state.startswith("adm_easy_fsub_input:"):
+        fsid = int(state.split(":")[1])
+        context.user_data.pop("state", None)
+        approved_set = await _extract_approved_set(msg, text)
+        await process_easy_fsub_report(msg, context, fsid, approved_set)
         return
 
     if state in ("adm_chk_fb", "adm_chk_ig"):
@@ -3514,15 +3962,12 @@ async def handle_stateful_message(update: Update, context: ContextTypes.DEFAULT_
         out_lines = [f"🔍 <b>Live Account Check Result ({len(results)}টি):</b>\n"]
         for status_lbl, ident in results:
             out_lines.append(f"• <code>{ident}</code> → {status_lbl}")
-        if len(lines) > 30:
-            out_lines.append(f"\n⚠️ একবারে সর্বোচ্চ ৩০টি চেক করা হয় (বাকি {len(lines)-30}টি স্কিপ হয়েছে)।")
         await wait_m.edit_text("\n".join(out_lines), parse_mode=ParseMode.HTML, reply_markup=back_to_admin_kb())
         return
 
     if state.startswith("adm_up_stock:"):
         stype = state.split(":")[1]
         context.user_data.pop("state", None)
-        lines = []
         if msg.document:
             tg_file = await msg.document.get_file()
             bio = io.BytesIO()
@@ -3547,7 +3992,8 @@ async def handle_stateful_message(update: Update, context: ContextTypes.DEFAULT_
                 added += 1
             elif stype == "hotmail" and "|" in ln:
                 em = ln.split("|")[0].strip()
-                await db.execute("INSERT INTO hotmail_stock (email, raw_token, status, created_at) VALUES (?, ?, 'available', ?)", (em, ln, now_str))
+                mtype = detect_mail_type(ln)
+                await db.execute("INSERT INTO hotmail_stock (email, mail_type, raw_token, status, created_at) VALUES (?, ?, ?, 'available', ?)", (em, mtype, ln, now_str))
                 added += 1
         await msg.reply_text(f"✅ সফলভাবে <b>{added}টি</b> আইটেম স্টকে যুক্ত হয়েছে!", parse_mode=ParseMode.HTML, reply_markup=back_to_admin_kb())
         return
@@ -3607,7 +4053,6 @@ async def handle_stateful_message(update: Update, context: ContextTypes.DEFAULT_
         if text.lower() != "skip" and "|" in text:
             b_lbl, b_url = [x.strip() for x in text.split("|", 1)]
             kb = InlineKeyboardMarkup([[ikb_btn(b_lbl, url=b_url, style="primary")]])
-
         users = await db.fetchall("SELECT user_id FROM users")
         groups = await db.fetchall("SELECT chat_id FROM bot_groups")
         targets = [u["user_id"] for u in users] + [g["chat_id"] for g in groups]
@@ -3761,14 +4206,14 @@ async def handle_stateful_message(update: Update, context: ContextTypes.DEFAULT_
         return
 
     if state.startswith("adm_step_add:"):
-        _, sub_id_str, vtype = state.split(":", 2)
+        _, sub_id_str, vtype, mtype = state.split(":", 3)
         sub_id = int(sub_id_str)
         parts = [x.strip() for x in text.split("|", 1)]
         bname = parts[0]
         bprompt = parts[1] if len(parts) > 1 else f"{bname} দিন:"
         sub = await db.fetchone("SELECT category_id, steps_json FROM subcategories WHERE id = ?", (sub_id,))
         steps = json.loads(sub["steps_json"])
-        steps.append({"name": bname, "prompt": bprompt, "validator": vtype})
+        steps.append({"name": bname, "prompt": bprompt, "validator": vtype, "mail_type": mtype})
         await db.execute("UPDATE subcategories SET steps_json = ? WHERE id = ?", (json.dumps(steps, ensure_ascii=False), sub_id))
         _SUBS_CACHE.pop(sub["category_id"], None)
         context.user_data.pop("state", None)
@@ -3943,8 +4388,220 @@ async def handle_stateful_message(update: Update, context: ContextTypes.DEFAULT_
 
 
 # ==============================================================================
-# EXCEL GREEN/RED REPORT PROCESSORS
+# EASY REPORT & COLORED EXCEL REPORT PROCESSORS
 # ==============================================================================
+async def _extract_approved_set(msg, text: str) -> set:
+    if text.lower() == "all":
+        return {"__ALL__"}
+    if text.lower() == "none":
+        return set()
+    items = set()
+    if msg.document:
+        tg_file = await msg.document.get_file()
+        bio = io.BytesIO()
+        await tg_file.download_to_memory(out=bio)
+        bio.seek(0)
+        fn = (msg.document.file_name or "").lower()
+        if fn.endswith(".xlsx"):
+            wb = openpyxl.load_workbook(bio, data_only=True)
+            ws = wb.active
+            for r in ws.iter_rows(values_only=True):
+                for c in r:
+                    if c:
+                        items.add(str(c).strip().lower())
+        else:
+            for ln in bio.getvalue().decode("utf-8", errors="ignore").splitlines():
+                if ln.strip():
+                    items.add(ln.strip().lower())
+    else:
+        for ln in text.splitlines():
+            for tok in ln.replace(",", " ").split():
+                if tok.strip():
+                    items.add(tok.strip().lower())
+    return items
+
+
+async def process_easy_work_report(msg, context: ContextTypes.DEFAULT_TYPE, batch_id: int, approved_set: set) -> None:
+    batch = await db.fetchone("SELECT * FROM batches WHERE id = ?", (batch_id,))
+    subs = await db.fetchall("SELECT * FROM submissions WHERE batch_id = ? ORDER BY id ASC", (batch_id,))
+    if not batch or not subs:
+        await msg.reply_text("❌ ব্যাচের কোনো ডাটা পাওয়া যায়নি।", reply_markup=back_to_admin_kb())
+        return
+
+    tuid = batch["user_id"]
+    ref_bonus = float(await get_setting("referral_bonus", "3"))
+    green_fill = PatternFill(start_color="00B050", end_color="00B050", fill_type="solid")
+    red_fill = PatternFill(start_color="FF0000", end_color="FF0000", fill_type="solid")
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = f"Batch_{batch_id}"
+    ws.append(["SL", "Submission_ID", "Username", "Status"])
+
+    app_cnt, rej_cnt, earned = 0, 0, 0.0
+    is_all = "__ALL__" in approved_set
+
+    for idx, s in enumerate(subs, start=1):
+        uname_low = (s["gen_username"] or "").strip().lower()
+        sid_str = str(s["id"])
+        is_ok = is_all or (uname_low in approved_set) or (sid_str in approved_set)
+
+        r_idx = idx + 1
+        ws.cell(row=r_idx, column=1, value=idx)
+        ws.cell(row=r_idx, column=2, value=s["id"])
+        c_un = ws.cell(row=r_idx, column=3, value=s["gen_username"])
+        c_st = ws.cell(row=r_idx, column=4, value="APPROVED" if is_ok else "REJECTED")
+
+        if is_ok:
+            c_un.fill = green_fill
+            c_st.fill = green_fill
+            rate = float(s["rate"])
+            await db.execute("UPDATE submissions SET status = 'approved' WHERE id = ?", (s["id"],))
+            await db.execute(
+                "UPDATE users SET balance = balance + ?, total_income = total_income + ?, completed_jobs = completed_jobs + 1 WHERE user_id = ?",
+                (rate, rate, tuid),
+            )
+            app_cnt += 1
+            earned += rate
+        else:
+            c_un.fill = red_fill
+            c_st.fill = red_fill
+            await db.execute("UPDATE submissions SET status = 'rejected' WHERE id = ?", (s["id"],))
+            await db.execute("UPDATE users SET rejected_jobs = rejected_jobs + 1 WHERE user_id = ?", (tuid,))
+            rej_cnt += 1
+
+    invalidate_user_cache(tuid)
+    if app_cnt > 0:
+        usr = await db.fetchone("SELECT referred_by, referral_paid FROM users WHERE user_id = ?", (tuid,))
+        if usr and usr.get("referred_by") and not usr.get("referral_paid"):
+            ref_id = usr["referred_by"]
+            await db.execute("UPDATE users SET referral_paid = 1 WHERE user_id = ?", (tuid,))
+            await db.execute(
+                "UPDATE users SET balance = balance + ?, total_income = total_income + ?, referral_earnings = referral_earnings + ? WHERE user_id = ?",
+                (ref_bonus, ref_bonus, ref_bonus, ref_id),
+            )
+            invalidate_user_cache(ref_id)
+            try:
+                await context.bot.send_message(chat_id=ref_id, text=f"🎉 অভিনন্দন! আপনার রেফার করা ইউজারের প্রথম কাজ অ্যাপ্রুভ হওয়ায় <b>৳{ref_bonus:.0f}</b> বোনাস যোগ হয়েছে!", parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
+
+    now_str = datetime.datetime.now(BD_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    await db.execute(
+        "UPDATE batches SET approved_count = ?, rejected_count = ?, status = 'reported', reported_at = ? WHERE id = ?",
+        (app_cnt, rej_cnt, now_str, batch_id),
+    )
+
+    bio = io.BytesIO()
+    wb.save(bio)
+    bio.seek(0)
+
+    try:
+        await context.bot.send_message(
+            chat_id=tuid,
+            text=(
+                f"📊 <b>আপনার কাজের রিপোর্ট এসেছে! (#Batch_{batch_id})</b>\n\n"
+                f"📂 কাজ: <b>{batch['subcategory_name']}</b>\n"
+                f"📦 মোট জমাকৃত: <b>{len(subs)}টি</b>\n"
+                f"✅ অ্যাপ্রুভ (সবুজ): <b>{app_cnt}টি</b>\n"
+                f"❌ রিজেক্ট/নষ্ট (লাল): <b>{rej_cnt}টি</b>\n"
+                f"💰 ব্যালেন্সে যোগ হয়েছে: <b>৳{earned:.2f}</b>"
+            ),
+            parse_mode=ParseMode.HTML,
+        )
+        await context.bot.send_document(chat_id=tuid, document=bio, filename=f"Report_Batch_{batch_id}.xlsx", caption="📁 আপনার কালারফুল রিপোর্ট ফাইল।")
+    except Exception:
+        pass
+
+    await msg.reply_text(
+        f"✅ <b>Easy Work Report সম্পন্ন!</b>\n✅ অ্যাপ্রুভ: {app_cnt}টি (৳{earned:.2f})\n❌ রিজেক্ট: {rej_cnt}টি",
+        parse_mode=ParseMode.HTML,
+        reply_markup=back_to_admin_kb(),
+    )
+
+
+async def process_easy_fsub_report(msg, context: ContextTypes.DEFAULT_TYPE, fsub_id: int, approved_set: set) -> None:
+    fs = await db.fetchone("SELECT * FROM file_submissions WHERE id = ?", (fsub_id,))
+    rows = await db.fetchall("SELECT * FROM file_submit_rows WHERE fsub_id = ? ORDER BY id ASC", (fsub_id,))
+    if not fs or not rows:
+        await msg.reply_text("❌ ডাটা পাওয়া যায়নি।", reply_markup=back_to_admin_kb())
+        return
+
+    tuid = fs["user_id"]
+    ref_bonus = float(await get_setting("referral_bonus", "3"))
+    green_fill = PatternFill(start_color="00B050", end_color="00B050", fill_type="solid")
+    red_fill = PatternFill(start_color="FF0000", end_color="FF0000", fill_type="solid")
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["UID / Email", "Status"])
+
+    app_cnt, rej_cnt, earned = 0, 0, 0.0
+    is_all = "__ALL__" in approved_set
+
+    for idx, r in enumerate(rows, start=2):
+        ident_low = (r["identifier"] or "").strip().lower()
+        is_ok = is_all or (ident_low in approved_set)
+        c1 = ws.cell(row=idx, column=1, value=r["identifier"])
+        c2 = ws.cell(row=idx, column=2, value="OK" if is_ok else "BACK")
+        if is_ok:
+            c1.fill = green_fill
+            c2.fill = green_fill
+            rate = float(r["rate"])
+            await db.execute("UPDATE file_submit_rows SET status = 'approved' WHERE id = ?", (r["id"],))
+            await db.execute(
+                "UPDATE users SET balance = balance + ?, total_income = total_income + ?, completed_jobs = completed_jobs + 1 WHERE user_id = ?",
+                (rate, rate, tuid),
+            )
+            app_cnt += 1
+            earned += rate
+        else:
+            c1.fill = red_fill
+            c2.fill = red_fill
+            await db.execute("UPDATE file_submit_rows SET status = 'rejected' WHERE id = ?", (r["id"],))
+            await db.execute("UPDATE users SET rejected_jobs = rejected_jobs + 1 WHERE user_id = ?", (tuid,))
+            rej_cnt += 1
+
+    await db.execute("UPDATE file_submissions SET status = 'reported' WHERE id = ?", (fsub_id,))
+    invalidate_user_cache(tuid)
+
+    if app_cnt > 0:
+        usr = await db.fetchone("SELECT referred_by, referral_paid FROM users WHERE user_id = ?", (tuid,))
+        if usr and usr.get("referred_by") and not usr.get("referral_paid"):
+            ref_id = usr["referred_by"]
+            await db.execute("UPDATE users SET referral_paid = 1 WHERE user_id = ?", (tuid,))
+            await db.execute(
+                "UPDATE users SET balance = balance + ?, total_income = total_income + ?, referral_earnings = referral_earnings + ? WHERE user_id = ?",
+                (ref_bonus, ref_bonus, ref_bonus, ref_id),
+            )
+            invalidate_user_cache(ref_id)
+
+    bio = io.BytesIO()
+    wb.save(bio)
+    bio.seek(0)
+    try:
+        await context.bot.send_message(
+            chat_id=tuid,
+            text=(
+                f"🗓 <b>আপনার {fs['category_name']} ফাইলের রিপোর্ট এসেছে! (#File_{fsub_id})</b>\n\n"
+                f"📦 মোট জমাকৃত: <b>{len(rows)}টি</b>\n"
+                f"✅ Ok ID (সবুজ): <b>{app_cnt}টি</b>\n"
+                f"❌ Back ID (লাল): <b>{rej_cnt}টি</b>\n"
+                f"💰 ব্যালেন্সে যোগ হয়েছে: <b>৳{earned:.2f}</b>"
+            ),
+            parse_mode=ParseMode.HTML,
+        )
+        await context.bot.send_document(chat_id=tuid, document=bio, filename=f"Report_File_{fsub_id}.xlsx")
+    except Exception:
+        pass
+
+    await msg.reply_text(
+        f"✅ <b>File Submit রিপোর্ট সম্পন্ন!</b>\n✅ Ok: {app_cnt}টি (৳{earned:.2f})\n❌ Back: {rej_cnt}টি",
+        parse_mode=ParseMode.HTML,
+        reply_markup=back_to_admin_kb(),
+    )
+
+
 async def process_admin_report_excel(msg, context: ContextTypes.DEFAULT_TYPE, bio: io.BytesIO) -> None:
     wb = openpyxl.load_workbook(bio)
     ws = wb.active
