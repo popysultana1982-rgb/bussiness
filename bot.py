@@ -971,38 +971,54 @@ async def start_live_updater(bot, kind: str, val: str, chat_id: int, msg_id: int
     return key
 
 
-async def ask_groq_ai(user_question: str, bot_name: str) -> str:
+async def ask_groq_ai(user_question: str, bot_name: str, user_ctx: str = "") -> str:
     if not GROQ_API_KEY:
         return "⚠️ AI Assistant এখনো কনফিগার করা হয়নি। Render Environment Variables-এ `GROQ_API_KEY` যোগ করুন।"
     system_prompt = (
-        f"You are the friendly Bangla & English AI Assistant inside the '{bot_name}' Telegram bot. "
-        "Help users understand how to do Work (Instagram/Facebook account creation with 2FA, Hotmail/Outlook OTP, Cookies), "
+        f"You are the friendly, natural Bangla & English AI Assistant inside the '{bot_name}' Telegram bot. "
+        "Chat naturally with users (respond warmly to greetings like Assalamu Alaikum, Hello, etc.), and help them understand "
+        "how to do Work (Instagram/Facebook account creation with 2FA, Hotmail/Outlook OTP, Cookies), "
         "how to submit Excel (.xlsx) files in File Submit, how to check Balance & History, how to Withdraw (bKash, Nagad, Binance), "
         "and how Referrals work. Keep answers concise, clear, and helpful in the user's language (mostly Bangla)."
     )
+    if user_ctx:
+        system_prompt += f"\nCurrent user info: {user_ctx}"
+
+    models_to_try = []
+    for m in (GROQ_MODEL, "llama-3.1-8b-instant", "llama-3.3-70b-versatile", "gemma2-9b-it"):
+        if m and m not in models_to_try:
+            models_to_try.append(m)
+
     sess = await get_http_session()
-    try:
-        async with sess.post(
-            "https://api.groq.com/openai/v1/chat/completions",
-            headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
-            json={
-                "model": GROQ_MODEL,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_question},
-                ],
-                "temperature": 0.6,
-                "max_tokens": 500,
-            },
-        ) as resp:
-            if resp.status == 200:
-                data = await resp.json()
-                return data["choices"][0]["message"]["content"].strip()
-            err_txt = await resp.text()
-            logger.warning(f"Groq API error {resp.status}: {err_txt}")
-            return "❌ AI সার্ভার থেকে উত্তর পাওয়া যায়নি, কিছুক্ষণ পর চেষ্টা করুন।"
-    except Exception as e:
-        return f"❌ AI কানেকশন এরর: {e}"
+    last_status = 0
+    last_err = ""
+    for model_name in models_to_try:
+        try:
+            async with sess.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
+                json={
+                    "model": model_name,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_question},
+                    ],
+                    "temperature": 0.6,
+                    "max_tokens": 500,
+                },
+            ) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    return data["choices"][0]["message"]["content"].strip()
+                last_status = resp.status
+                last_err = (await resp.text())[:200]
+                logger.warning(f"Groq API error ({model_name}) {resp.status}: {last_err}")
+                if resp.status in (401, 403):
+                    return f"❌ AI API Key সমস্যা (Error {resp.status})! Render Environment Variables-এ সঠিক GROQ_API_KEY দিন।"
+        except Exception as e:
+            last_err = str(e)
+            logger.warning(f"Groq connection error ({model_name}): {e}")
+    return f"❌ AI সার্ভার থেকে উত্তর পাওয়া যায়নি (Code {last_status or 'Network'})। কিছুক্ষণ পর চেষ্টা করুন।"
 
 
 async def check_fb_account_live(uid_or_link: str) -> Tuple[str, str]:
@@ -3738,9 +3754,9 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         context.user_data["state"] = "user_ai_chat"
         await update.message.reply_text(
-            "🤖 <b>AI Assistant চালু হয়েছে!</b>\nবট বা কাজ সম্পর্কে আপনার যেকোনো প্রশ্ন লিখুন (বের হতে ❌ Cancel চাপুন):",
+            "🤖 <b>AI Assistant চালু হয়েছে!</b>\nআপনার যেকোনো প্রশ্ন বা কথা লিখুন—আর অন্য কোনো কাজে যেতে চাইলে নিচের যেকোনো বাটনে চাপ দিন:",
             parse_mode=ParseMode.HTML,
-            reply_markup=ReplyKeyboardMarkup([[kb_btn("❌ Cancel", style="danger")]], resize_keyboard=True),
+            reply_markup=await main_keyboard(uid),
         )
     elif text == "⚙️ Admin Panel" and await is_admin(uid):
         await admin_cmd(update, context)
@@ -3767,9 +3783,24 @@ async def handle_stateful_message(update: Update, context: ContextTypes.DEFAULT_
         return
 
     if state == "user_ai_chat":
+        lbl = await get_main_btn_labels()
+        extra_btns = json.loads(await get_setting("extra_buttons_json", "[]"))
+        extra_labels = {b["label"] for b in extra_btns}
+        menu_triggers = {
+            lbl["work"], lbl["fsub"], lbl["bal"], lbl["wd"], lbl["ref"], lbl["sup"], lbl["new"],
+            lbl.get("ai", "🤖 AI Assistant"), "💼 Work", "📁 File Submit", "💰 Balance",
+            "💸 Withdraw", "🎁 My Referral", "🆘 Support", "🆕 I'm New", "🆕 আমি নতুন",
+            "🤖 AI Assistant", "⚙️ Admin Panel", "◀️ Work Menu ▸"
+        } | extra_labels
+        if text in menu_triggers:
+            context.user_data.pop("state", None)
+            await message_handler(update, context)
+            return
         wait_m = await msg.reply_text("🤖 চিন্তা করছি...")
         bot_name = context.bot.first_name or "Fast Account Bot"
-        ans = await ask_groq_ai(text, bot_name)
+        u_info = await ensure_user(update)
+        u_ctx = f"Name={u_info.get('full_name')}, Balance={u_info.get('balance', 0):.2f} BDT, CompletedJobs={u_info.get('completed_jobs', 0)}"
+        ans = await ask_groq_ai(text, bot_name, user_ctx=u_ctx)
         await wait_m.edit_text(ans)
         return
 
