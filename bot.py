@@ -63,7 +63,7 @@ logger = logging.getLogger(__name__)
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
-GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
 PORT = int(os.getenv("PORT", "10000"))
 WEBHOOK_BASE = (os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
 OWNER_ID = int(os.getenv("OWNER_ID", "8919985167"))
@@ -974,21 +974,26 @@ async def start_live_updater(bot, kind: str, val: str, chat_id: int, msg_id: int
     return key
 
 
-async def ask_groq_ai(user_question: str, bot_name: str, user_ctx: str = "") -> str:
+async def ask_groq_ai(user_question: str, bot_name: str, user_ctx: str = "", history: Optional[List[Dict[str, str]]] = None) -> str:
     if not GROQ_API_KEY:
         return "⚠️ AI Assistant এখনো কনফিগার করা হয়নি। Render Environment Variables-এ `GROQ_API_KEY` যোগ করুন।"
     system_prompt = (
-        f"You are the friendly, natural Bangla & English AI Assistant inside the '{bot_name}' Telegram bot. "
-        "Chat naturally with users (respond warmly to greetings like Assalamu Alaikum, Hello, etc.), and help them understand "
-        "how to do Work (Instagram/Facebook account creation with 2FA, Hotmail/Outlook OTP, Cookies), "
-        "how to submit Excel (.xlsx) files in File Submit, how to check Balance & History, how to Withdraw (bKash, Nagad, Binance), "
-        "and how Referrals work. Keep answers concise, clear, and helpful in the user's language (mostly Bangla)."
+        f"You are an intelligent, warm, and natural general-purpose AI assistant (like Gemini/ChatGPT) integrated inside '{bot_name}'. "
+        "You can answer ANY question on ANY topic—everyday conversation, general knowledge, coding, writing, study, math, advice, or anything else—freely, naturally, and thoughtfully in the user's language (Bangla or English). "
+        "Do NOT restrict yourself only to bot topics. "
+        "Additionally, if the user specifically asks about this bot, you know it supports Work (Instagram/Facebook tasks with 2FA, Mail OTP, Cookies), "
+        "File Submit (.xlsx), Balance & History, Withdraw (bKash, Nagad, Binance), and Referrals."
     )
     if user_ctx:
-        system_prompt += f"\nCurrent user info: {user_ctx}"
+        system_prompt += f"\nUser profile: {user_ctx}"
+
+    messages = [{"role": "system", "content": system_prompt}]
+    if history:
+        messages.extend(history[-10:])
+    messages.append({"role": "user", "content": user_question})
 
     models_to_try = []
-    for m in (GROQ_MODEL, "llama-3.1-8b-instant", "llama-3.3-70b-versatile", "gemma2-9b-it"):
+    for m in (GROQ_MODEL, "openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"):
         if m and m not in models_to_try:
             models_to_try.append(m)
 
@@ -1002,12 +1007,9 @@ async def ask_groq_ai(user_question: str, bot_name: str, user_ctx: str = "") -> 
                 headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
                 json={
                     "model": model_name,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_question},
-                    ],
-                    "temperature": 0.6,
-                    "max_tokens": 500,
+                    "messages": messages,
+                    "temperature": 0.7,
+                    "max_tokens": 1500,
                 },
             ) as resp:
                 if resp.status == 200:
@@ -3876,8 +3878,12 @@ async def handle_stateful_message(update: Update, context: ContextTypes.DEFAULT_
         bot_name = context.bot.first_name or "Fast Account Bot"
         u_info = await ensure_user(update)
         u_ctx = f"Name={u_info.get('full_name')}, Balance={u_info.get('balance', 0):.2f} BDT, CompletedJobs={u_info.get('completed_jobs', 0)}"
-        ans = await ask_groq_ai(text, bot_name, user_ctx=u_ctx)
-        await wait_m.edit_text(ans)
+        hist = context.user_data.get("ai_history", [])
+        ans = await ask_groq_ai(text, bot_name, user_ctx=u_ctx, history=hist)
+        hist.append({"role": "user", "content": text})
+        hist.append({"role": "assistant", "content": ans})
+        context.user_data["ai_history"] = hist[-12:]
+        await wait_m.edit_text(ans[:4000])
         return
 
     if state == "wd_account":
