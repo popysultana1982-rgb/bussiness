@@ -1,6 +1,6 @@
 # ==============================================================================
 # FILE: bot.py
-# PROJECT: All-in-One Fast Account, Work, File Submit & AI Assistant Bot
+# PROJECT: All-in-One Fast Account, Work, File Submit & Groq AI Assistant Bot
 # ==============================================================================
 
 import asyncio
@@ -32,6 +32,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ParseMode
+from telegram.error import RetryAfter
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -62,9 +63,8 @@ logger = logging.getLogger(__name__)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
-_DISCOVERED_GEMINI_MODEL: Optional[str] = None
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
 PORT = int(os.getenv("PORT", "10000"))
 WEBHOOK_BASE = (os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
 OWNER_ID = int(os.getenv("OWNER_ID", "8919985167"))
@@ -110,13 +110,15 @@ MAIL_TYPE_LABELS = {
 
 _HTTP_SESSION: Optional[aiohttp.ClientSession] = None
 LIVE_UPDATERS: Dict[str, asyncio.Task] = {}
+LIVE_META: Dict[str, Dict[str, Any]] = {}
+MAIL_API_SEM = asyncio.Semaphore(80)
 
 
 async def get_http_session() -> aiohttp.ClientSession:
     global _HTTP_SESSION
     if _HTTP_SESSION is None or _HTTP_SESSION.closed:
-        connector = aiohttp.TCPConnector(limit=60, ttl_dns_cache=300)
-        timeout = aiohttp.ClientTimeout(total=15)
+        connector = aiohttp.TCPConnector(limit=350, limit_per_host=150, ttl_dns_cache=300)
+        timeout = aiohttp.ClientTimeout(total=15, connect=5)
         _HTTP_SESSION = aiohttp.ClientSession(connector=connector, timeout=timeout)
     return _HTTP_SESSION
 
@@ -186,8 +188,8 @@ class AsyncDatabase:
         if self.use_pg:
             self.pool = await asyncpg.create_pool(
                 dsn=self.db_url,
-                min_size=2,
-                max_size=12,
+                min_size=3,
+                max_size=25,
                 statement_cache_size=0,
                 ssl="require",
             )
@@ -449,7 +451,7 @@ class AsyncDatabase:
             "password_reset_time": "00:00",
             "task_timeout_minutes": "15",
             "name_gen_mode": "stock_fallback",
-            "mail_stock_mode": "mixed",  # mixed | hotmail | rec_hotmail | outlook | rec_outlook | fr_outlook | rec_fr_outlook
+            "mail_stock_mode": "mixed",
             "support_link": "https://t.me/Talha_juba098",
             "extra_buttons_json": "[]",
             "main_btns_json": json.dumps({
@@ -830,7 +832,7 @@ def detect_mail_type(raw_token: str) -> str:
 
 
 async def fetch_hotmail_otp_details(raw_token: str, retries: int = 1) -> Dict[str, Any]:
-    """Calls https://code.yamin.bd/api.php?action=fetch and returns full details."""
+    """Calls https://code.yamin.bd/api.php?action=fetch with concurrency protection."""
     parts = [p.strip() for p in raw_token.strip().split("|")]
     if len(parts) < 4:
         return {"ok": False, "error": "ভুল ফরম্যাট! `email|password|refresh_token|client_id` হতে হবে।"}
@@ -844,35 +846,36 @@ async def fetch_hotmail_otp_details(raw_token: str, retries: int = 1) -> Dict[st
     last_err = "ইনবক্সে এখনো কোনো কোড পাওয়া যায়নি।"
     for attempt in range(retries):
         try:
-            async with sess.post(HOTMAIL_API_URL, json=payload) as resp:
-                if resp.status == 200:
-                    data = await resp.json(content_type=None)
-                    msgs = data.get("messages") or []
-                    subject = ""
-                    snippet = ""
-                    if msgs and isinstance(msgs, list):
-                        first_m = msgs[0]
-                        if isinstance(first_m, dict):
-                            subject = str(first_m.get("subject") or first_m.get("title") or "")
-                            snippet = str(first_m.get("body") or first_m.get("text") or first_m.get("snippet") or "")
-                        else:
-                            snippet = str(first_m)
-                    code = str(data.get("code") or "").strip()
-                    if not code and (subject or snippet):
-                        m_code = re.search(r"\b(\d{4,8})\b", f"{subject} {snippet}")
-                        if m_code:
-                            code = m_code.group(1)
-                    if data.get("status") or code or subject or snippet:
-                        return {
-                            "ok": True,
-                            "email": parts[0],
-                            "code": code or "N/A",
-                            "subject": subject or "Latest Inbox Message",
-                            "message": snippet[:200] if snippet else (code or "No message preview"),
-                        }
-                    last_err = data.get("message") or data.get("error") or "ইনবক্সে এখনো নতুন কোনো OTP কোড আসেনি।"
-                else:
-                    last_err = f"API স্ট্যাটাস: {resp.status}"
+            async with MAIL_API_SEM:
+                async with sess.post(HOTMAIL_API_URL, json=payload) as resp:
+                    if resp.status == 200:
+                        data = await resp.json(content_type=None)
+                        msgs = data.get("messages") or []
+                        subject = ""
+                        snippet = ""
+                        if msgs and isinstance(msgs, list):
+                            first_m = msgs[0]
+                            if isinstance(first_m, dict):
+                                subject = str(first_m.get("subject") or first_m.get("title") or "")
+                                snippet = str(first_m.get("body") or first_m.get("text") or first_m.get("snippet") or "")
+                            else:
+                                snippet = str(first_m)
+                        code = str(data.get("code") or "").strip()
+                        if not code and (subject or snippet):
+                            m_code = re.search(r"\b(\d{4,8})\b", f"{subject} {snippet}")
+                            if m_code:
+                                code = m_code.group(1)
+                        if data.get("status") or code or subject or snippet:
+                            return {
+                                "ok": True,
+                                "email": parts[0],
+                                "code": code or "N/A",
+                                "subject": subject or "Latest Inbox Message",
+                                "message": snippet[:200] if snippet else (code or "No message preview"),
+                            }
+                        last_err = data.get("message") or data.get("error") or "ইনবক্সে এখনো নতুন কোনো OTP কোড আসেনি।"
+                    else:
+                        last_err = f"API স্ট্যাটাস: {resp.status}"
         except Exception as e:
             last_err = f"কানেকশন এরর: {e}"
         if attempt < retries - 1:
@@ -880,7 +883,7 @@ async def fetch_hotmail_otp_details(raw_token: str, retries: int = 1) -> Dict[st
     return {"ok": False, "email": parts[0], "error": last_err}
 
 
-def build_live_mail_text(res: Dict[str, Any], live_on: bool = True) -> str:
+def build_live_mail_text(res: Dict[str, Any], live_on: bool = True, auto_stopped: bool = False) -> str:
     now_t = datetime.datetime.now(BD_TZ).strftime("%I:%M:%S %p")
     if res.get("ok"):
         txt = (
@@ -896,7 +899,9 @@ def build_live_mail_text(res: Dict[str, Any], live_on: bool = True) -> str:
             f"⏳ <b>Status:</b> {res.get('error')}"
         )
     if live_on:
-        txt += f"\n⏳ <i>প্রতি ৫ সেকেন্ডে অটো-আপডেট হচ্ছে ({now_t})</i>"
+        txt += f"\n⏳ <i>লাইভ অটো-আপডেট চলছে (৬০ সেকেন্ড পর অটো-অফ হবে • {now_t})</i>"
+    elif auto_stopped:
+        txt += f"\n⏹ <i>৬০ সেকেন্ড পূর্ণ হওয়ায় অটো-আপডেট বন্ধ হয়েছে ({now_t})</i>"
     else:
         txt += f"\n⏹ <i>লাইভ অটো-আপডেট বন্ধ করা হয়েছে ({now_t})</i>"
     return txt
@@ -911,7 +916,7 @@ def build_live_mail_kb(key: str, code_val: Optional[str], live_on: bool = True) 
     return InlineKeyboardMarkup([row1])
 
 
-def build_live_2fa_text(secret: str, otp: str, rem: int, live_on: bool = True) -> str:
+def build_live_2fa_text(secret: str, otp: str, rem: int, live_on: bool = True, auto_stopped: bool = False) -> str:
     now_t = datetime.datetime.now(BD_TZ).strftime("%I:%M:%S %p")
     txt = (
         f"🔐 <b>Live 2FA Authenticator</b>\n"
@@ -920,7 +925,9 @@ def build_live_2fa_text(secret: str, otp: str, rem: int, live_on: bool = True) -
         f"⏱ <b>Time Remaining:</b> {rem}s"
     )
     if live_on:
-        txt += f"\n⏳ <i>প্রতি ৫ সেকেন্ডে অটো-আপডেট হচ্ছে ({now_t})</i>"
+        txt += f"\n⏳ <i>লাইভ অটো-আপডেট চলছে (৬০ সেকেন্ড পর অটো-অফ হবে • {now_t})</i>"
+    elif auto_stopped:
+        txt += f"\n⏹ <i>৬০ সেকেন্ড পূর্ণ হওয়ায় অটো-আপডেট বন্ধ হয়েছে ({now_t})</i>"
     else:
         txt += f"\n⏹ <i>অটো-আপডেট বন্ধ করা হয়েছে ({now_t})</i>"
     return txt
@@ -936,38 +943,77 @@ def build_live_2fa_kb(key: str, otp: str, live_on: bool = True) -> InlineKeyboar
     return InlineKeyboardMarkup([row1])
 
 
-# Store active live parameters: {key: {"kind": "mail"|"2fa", "val": ..., "chat_id": ..., "msg_id": ..., "on": True}}
-LIVE_META: Dict[str, Dict[str, Any]] = {}
-
-
 async def start_live_updater(bot, kind: str, val: str, chat_id: int, msg_id: int) -> str:
     key = uuid.uuid4().hex[:10]
-    LIVE_META[key] = {"kind": kind, "val": val, "chat_id": chat_id, "msg_id": msg_id, "on": True}
+    LIVE_META[key] = {
+        "kind": kind,
+        "val": val,
+        "chat_id": chat_id,
+        "msg_id": msg_id,
+        "on": True,
+        "expires_at": time.time() + 600,
+    }
+
+    async def _safe_edit(txt: str, kb: InlineKeyboardMarkup) -> None:
+        try:
+            await bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=msg_id,
+                text=txt,
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
+        except RetryAfter as ra:
+            await asyncio.sleep(min(float(ra.retry_after) + 0.5, 10.0))
+        except Exception:
+            pass
 
     async def _loop():
+        last_res: Optional[Dict[str, Any]] = None
+        last_otp: str = "000000"
+        last_rem: int = 30
         try:
-            for _ in range(24):  # up to 2 minutes (24 * 5s)
-                await asyncio.sleep(5)
+            # 60 seconds total window; adaptive interval under very high load
+            elapsed = 0
+            while elapsed < 60:
+                step_sec = 10 if len(LIVE_UPDATERS) > 250 else 5
+                await asyncio.sleep(step_sec)
+                elapsed += step_sec
                 meta = LIVE_META.get(key)
                 if not meta or not meta.get("on"):
-                    break
+                    return
                 if kind == "mail":
                     res = await fetch_hotmail_otp_details(val, retries=1)
+                    last_res = res
                     txt = build_live_mail_text(res, live_on=True)
                     kb = build_live_mail_kb(key, res.get("code"), live_on=True)
                 else:
                     otp, rem, _ = await fetch_2fa_code(val)
                     if not otp:
-                        break
+                        return
+                    last_otp, last_rem = otp, rem
                     txt = build_live_2fa_text(val, otp, rem, live_on=True)
                     kb = build_live_2fa_kb(key, otp, live_on=True)
-                try:
-                    await bot.edit_message_text(chat_id=chat_id, message_id=msg_id, text=txt, parse_mode=ParseMode.HTML, reply_markup=kb)
-                except Exception:
-                    pass
-        finally:
+                await _safe_edit(txt, kb)
+
+            # 60 seconds completed -> auto-stop and update message UI cleanly
             meta = LIVE_META.get(key)
             if meta and meta.get("on"):
+                meta["on"] = False
+                if kind == "mail":
+                    res = last_res or await fetch_hotmail_otp_details(val, retries=1)
+                    txt = build_live_mail_text(res, live_on=False, auto_stopped=True)
+                    kb = build_live_mail_kb(key, res.get("code"), live_on=False)
+                else:
+                    otp, rem, _ = await fetch_2fa_code(val)
+                    otp = otp or last_otp
+                    rem = rem if otp else last_rem
+                    txt = build_live_2fa_text(val, otp, rem, live_on=False, auto_stopped=True)
+                    kb = build_live_2fa_kb(key, otp, live_on=False)
+                await _safe_edit(txt, kb)
+        finally:
+            meta = LIVE_META.get(key)
+            if meta:
                 meta["on"] = False
             LIVE_UPDATERS.pop(key, None)
 
@@ -975,100 +1021,76 @@ async def start_live_updater(bot, kind: str, val: str, chat_id: int, msg_id: int
     return key
 
 
-async def ask_gemini_ai(user_question: str, bot_name: str, user_ctx: str = "", history: Optional[List[Dict[str, str]]] = None) -> str:
-    if not GEMINI_API_KEY:
-        return "⚠️ AI Assistant এখনো কনফিগার করা হয়নি। Render Environment Variables-এ `GEMINI_API_KEY` যোগ করুন।"
+async def ask_groq_ai(
+    user_question: str,
+    bot_name: str,
+    user_ctx: str = "",
+    history: Optional[List[Dict[str, str]]] = None,
+) -> str:
+    if not GROQ_API_KEY:
+        return "⚠️ AI Assistant এখনো কনফিগার করা হয়নি। Render Environment Variables-এ `GROQ_API_KEY` যোগ করুন।"
+
     system_prompt = (
         f"You are an intelligent, warm, friendly, and natural AI assistant inside '{bot_name}' on Telegram. "
-        "Reply naturally in the user's language (Bangla, Banglish, or English) to ANY topic—casual chat, personal/playful questions "
-        "(e.g., if asked where you live, say warmly that you live virtually in the cloud / Telegram server), general knowledge, "
-        "coding, study, writing, math, or advice. Never give robotic refusals on harmless questions. "
+        "Reply naturally in the user's language (Bangla, Banglish, or English) to ANY topic—casual chat, personal/playful questions, "
+        "general knowledge, coding, study, writing, math, or advice. Never give robotic refusals on harmless questions. "
         "If the user asks about this bot, you also know it supports Work (Instagram/Facebook tasks with 2FA, Mail OTP, Cookies), "
         "File Submit (.xlsx), Balance & History, Withdraw (bKash, Nagad, Binance), and Referrals."
     )
     if user_ctx:
         system_prompt += f"\nCurrent user profile: {user_ctx}"
 
-    contents = []
+    messages = [{"role": "system", "content": system_prompt}]
     if history:
         for h in history[-10:]:
-            role = "model" if h.get("role") == "assistant" else "user"
-            contents.append({"role": role, "parts": [{"text": h.get("content", "")}]})
-    contents.append({"role": "user", "parts": [{"text": user_question}]})
+            role = "assistant" if h.get("role") == "assistant" else "user"
+            messages.append({"role": role, "content": h.get("content", "")})
+    messages.append({"role": "user", "content": user_question})
 
-    global _DISCOVERED_GEMINI_MODEL
     sess = await get_http_session()
+    url = "https://api.groq.com/openai/v1/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Content-Type": "application/json",
+    }
 
-    async def _call_model(m_name: str) -> Tuple[Optional[str], int, str]:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{m_name}:generateContent?key={GEMINI_API_KEY}"
+    models_to_try = []
+    for m in (GROQ_MODEL, "llama-3.3-70b-versatile", "llama-3.1-8b-instant"):
+        if m and m not in models_to_try:
+            models_to_try.append(m)
+
+    last_err = ""
+    for m_name in models_to_try:
         payload = {
-            "system_instruction": {"parts": [{"text": system_prompt}]},
-            "contents": contents,
-            "generationConfig": {"temperature": 0.75, "maxOutputTokens": 1500},
+            "model": m_name,
+            "messages": messages,
+            "temperature": 0.75,
+            "max_tokens": 1500,
         }
         try:
-            async with sess.post(url, json=payload) as resp:
+            async with sess.post(url, headers=headers, json=payload) as resp:
                 if resp.status == 200:
                     data = await resp.json()
-                    cands = data.get("candidates") or []
-                    if cands:
-                        parts = (cands[0].get("content") or {}).get("parts") or []
-                        reply = "".join(str(p.get("text", "")) for p in parts).strip()
+                    choices = data.get("choices") or []
+                    if choices:
+                        reply = ((choices[0].get("message") or {}).get("content") or "").strip()
                         if reply:
-                            return reply, 200, ""
+                            return reply
                 raw_e = await resp.text()
                 try:
                     ej = json.loads(raw_e)
                     err_m = str((ej.get("error") or {}).get("message") or raw_e)[:180]
                 except Exception:
                     err_m = raw_e[:180]
-                logger.warning(f"Gemini API error ({m_name}) {resp.status}: {err_m}")
-                return None, resp.status, err_m
+                logger.warning(f"Groq API error ({m_name}) {resp.status}: {err_m}")
+                if resp.status in (401, 403):
+                    return f"❌ Groq API Key সমস্যা (Error {resp.status}): {err_m}"
+                last_err = f"Code {resp.status}: {err_m}"
         except Exception as e:
-            logger.warning(f"Gemini connection error ({m_name}): {e}")
-            return None, 0, str(e)[:180]
+            logger.warning(f"Groq connection error ({m_name}): {e}")
+            last_err = str(e)[:180]
 
-    models_to_try = []
-    for m in (_DISCOVERED_GEMINI_MODEL, GEMINI_MODEL, "gemini-3.8-flash", "gemini-2.5-flash"):
-        if m and m not in models_to_try:
-            models_to_try.append(m)
-
-    first_status, first_err = 0, ""
-    for m_name in models_to_try:
-        reply, st, err_m = await _call_model(m_name)
-        if reply:
-            _DISCOVERED_GEMINI_MODEL = m_name
-            return reply
-        if st in (401, 403):
-            return f"❌ Gemini API Key সমস্যা (Error {st}): {err_m}"
-        if not first_err:
-            first_status, first_err = st, err_m
-
-    # Auto-discover live active model from Google API if all hardcoded models failed
-    try:
-        list_url = f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}"
-        async with sess.get(list_url) as lresp:
-            if lresp.status == 200:
-                ldata = await lresp.json()
-                cands = []
-                for mod in ldata.get("models", []):
-                    if "generateContent" in (mod.get("supportedGenerationMethods") or []):
-                        mid = str(mod.get("name", "")).replace("models/", "")
-                        if "flash" in mid and "tts" not in mid and "image" not in mid:
-                            cands.insert(0, mid)
-                        elif "gemini" in mid and "tts" not in mid and "image" not in mid and "embedding" not in mid:
-                            cands.append(mid)
-                for mid in cands[:4]:
-                    if mid in models_to_try:
-                        continue
-                    reply, st, err_m = await _call_model(mid)
-                    if reply:
-                        _DISCOVERED_GEMINI_MODEL = mid
-                        return reply
-    except Exception as e:
-        logger.warning(f"Gemini model discovery error: {e}")
-
-    return f"❌ Gemini AI এরর (Code {first_status or 'Net'}): {first_err}"
+    return f"❌ Groq AI এরর: {last_err}"
 
 
 async def check_fb_account_live(uid_or_link: str) -> Tuple[str, str]:
@@ -1246,7 +1268,9 @@ async def release_task_resources(task: Dict[str, Any], user_id: int) -> None:
 
 
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+EMAIL_RE = re.compile(r"^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$")
 ALL_MAIL_DOMAINS = ("@hotmail.com", "@outlook.com", "@outlook.fr", "@live.com", "@msn.com")
+GMAIL_DOMAINS = ("@gmail.com", "@googlemail.com")
 
 
 def is_valid_cookies_format(val: str) -> bool:
@@ -1285,6 +1309,16 @@ async def validate_step_input(validator_type: str, text: str, required_mail_type
         if required_mail_type and required_mail_type != "any" and detected != required_mail_type:
             expected_lbl = MAIL_TYPE_LABELS.get(required_mail_type, required_mail_type)
             return False, f"❌ এই কাজে শুধুমাত্র <b>{expected_lbl}</b> গ্রহণযোগ্য! আপনি দিয়েছেন: <code>{MAIL_TYPE_LABELS.get(detected, detected)}</code>", ""
+        return True, "", email
+    elif validator_type == "mail_only_hotmail":
+        email = val.lower()
+        if not EMAIL_RE.match(email) or not any(email.endswith(d) for d in ALL_MAIL_DOMAINS):
+            return False, "❌ ভ্যালিড Hotmail / Outlook / FR Outlook ইমেইল দিন (যেমন: <code>name@hotmail.com</code> বা <code>name@outlook.com</code>)!", ""
+        return True, "", email
+    elif validator_type == "mail_only_gmail":
+        email = val.lower()
+        if not EMAIL_RE.match(email) or not any(email.endswith(d) for d in GMAIL_DOMAINS):
+            return False, "❌ ভ্যালিড Gmail অ্যাড্রেস দিন (যেমন: <code>example@gmail.com</code>)!", ""
         return True, "", email
     elif validator_type in ("2fa", "2fa_generate"):
         clean = re.sub(r"[\s\-]+", "", val).upper()
@@ -1401,7 +1435,6 @@ async def get_main_btn_layout() -> List[List[str]]:
         layout = []
     if not layout or not isinstance(layout, list):
         layout = [list(r) for r in DEFAULT_MAIN_LAYOUT]
-    # Ensure all standard keys exist in layout
     present = {k for r in layout for k in r}
     for k in ("work", "fsub", "bal", "wd", "ref", "sup", "new", "ai"):
         if k not in present:
@@ -1660,7 +1693,7 @@ def parse_and_validate_fsub_excel(bio: io.BytesIO, required_format: str) -> Tupl
 
 
 # ==============================================================================
-# BACKGROUND SCHEDULER (TASK EXPIRY, AUTO-CLOSE, AUTO PAYMENT PROOF)
+# BACKGROUND SCHEDULER (TASK EXPIRY, AUTO-CLOSE, AUTO PROOF, MEMORY CLEANUP)
 # ==============================================================================
 async def background_scheduler(application: Application) -> None:
     global _SUBS_CACHE
@@ -1671,6 +1704,12 @@ async def background_scheduler(application: Application) -> None:
             now_ts = time.time()
             now_bd = datetime.datetime.now(BD_TZ)
             hhmm = now_bd.strftime("%H:%M")
+
+            # Prune expired LIVE_META entries to prevent unbounded memory growth
+            expired_live_keys = [k for k, m in list(LIVE_META.items()) if now_ts > m.get("expires_at", now_ts + 600)]
+            for k in expired_live_keys:
+                if k not in LIVE_UPDATERS:
+                    LIVE_META.pop(k, None)
 
             timeout_min = int(float(await get_setting("task_timeout_minutes", "15")))
             if timeout_min > 0:
@@ -1814,7 +1853,7 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 # ==============================================================================
-# WORK & TASK FLOW (0-STEP REGISTER SUPPORT, 2FA LIVE, MAIL OTP LIVE, COOKIES)
+# WORK & TASK FLOW (0-STEP REGISTER, 2FA LIVE, MAIL OTP LIVE, MAIL-ONLY, COOKIES)
 # ==============================================================================
 async def handle_work_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     cats = await get_active_categories()
@@ -2252,6 +2291,8 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 await query.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=kb)
             except Exception:
                 pass
+        else:
+            await query.answer("⏱ সেশন মেয়াদ শেষ হয়েছে। নতুন করে কোড নিন।", show_alert=True)
         return
 
     # User History inside Balance
@@ -2413,8 +2454,155 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 
 # ==============================================================================
-# ADMIN CALLBACK HANDLER
+# ADMIN CALLBACK HANDLER & GENERATOR HELPERS
 # ==============================================================================
+async def build_gen_tools_view() -> Tuple[str, InlineKeyboardMarkup]:
+    n_tot = (await db.fetchone("SELECT COUNT(*) AS c FROM name_stock"))["c"]
+    n_used = (await db.fetchone("SELECT COUNT(*) AS c FROM name_stock WHERE status = 'used'"))["c"]
+    u_tot = (await db.fetchone("SELECT COUNT(*) AS c FROM username_stock"))["c"]
+    u_used = (await db.fetchone("SELECT COUNT(*) AS c FROM username_stock WHERE status = 'used'"))["c"]
+    h_rem = (await db.fetchone("SELECT COUNT(*) AS c FROM hotmail_stock WHERE status = 'available'"))["c"]
+
+    kb = [
+        [ikb_btn("👤 Name Generator (FB / IG)", callback_data="adm:gen_name_pick", style="success")],
+        [ikb_btn("🆔 Username Generator (Continuous)", callback_data="adm:gen_uname_pick", style="success")],
+        [ikb_btn("🔐 2FA Code Generator (Continuous)", callback_data="adm:adm_2fa_ask", style="primary")],
+        [ikb_btn("📩 Mail OTP Reader (Continuous)", callback_data="adm:adm_hm_otp_ask", style="primary")],
+        [ikb_btn("⬅️ Back to Admin Panel", callback_data="adm:home", style="primary")],
+    ]
+    txt = (
+        "🔐 <b>Admin 2FA & Name Generator</b>\n\n"
+        f"👤 <b>Name Stock:</b> মোট {n_tot} | ইউজড {n_used} | বাকি <b>{n_tot - n_used}</b>\n"
+        f"🆔 <b>Username Stock:</b> মোট {u_tot} | ইউজড {u_used} | বাকি <b>{u_tot - u_used}</b>\n"
+        f"📧 <b>Mail Stock বাকি:</b> <b>{h_rem}টি</b>\n\n"
+        "💡 যেকোনো অপশনে একবার ঢুকলে <b>❌ Cancel</b> না করা পর্যন্ত একের পর এক কোড বা নাম নিতে পারবেন।"
+    )
+    return txt, InlineKeyboardMarkup(kb)
+
+
+def build_fb_name_menu_kb(src_mode: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [ikb_btn("👤 Name (First + Last আলাদা)", callback_data=f"adm:gen_cont:fb_name:{src_mode}", style="success")],
+        [ikb_btn("⬅️ Back", callback_data=f"adm:gen_name_plat:{src_mode}", style="primary")],
+    ])
+
+
+def build_ig_name_menu_kb(src_mode: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [ikb_btn("👤 Only Name", callback_data=f"adm:gen_cont:ig_name:{src_mode}", style="success")],
+        [ikb_btn("🆔 Name + Username", callback_data=f"adm:gen_cont:ig_both:{src_mode}", style="success")],
+        [ikb_btn("⬅️ Back", callback_data=f"adm:gen_name_plat:{src_mode}", style="primary")],
+    ])
+
+
+def build_uname_pick_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [ikb_btn("📦 স্টকের (Uploaded Stock) নেব", callback_data="adm:gen_cont:uname:stock", style="success")],
+        [ikb_btn("🤖 বটের অটো-জেনারেটেড নেব", callback_data="adm:gen_cont:uname:auto", style="primary")],
+        [ikb_btn("⬅️ Back", callback_data="adm:gen_tools", style="primary")],
+    ])
+
+
+async def send_admin_gen_item_message(target_msg, uid: int, kind: str, src_mode: str, include_kb: bool = False) -> None:
+    res = await _pop_admin_gen_item_v2(uid, kind, src_mode)
+    reply_kb = ReplyKeyboardMarkup(
+        [[kb_btn("➡️ Next", style="success"), kb_btn("❌ Cancel", style="danger")]],
+        resize_keyboard=True,
+    ) if include_kb else None
+
+    if not res["ok"]:
+        await target_msg.reply_text(
+            f"⚠️ {res['error']}\n\nআগের পেজে ফিরে যেতে <b>❌ Cancel</b> চাপুন।",
+            parse_mode=ParseMode.HTML,
+            reply_markup=reply_kb,
+        )
+        return
+
+    if kind == "fb_name":
+        first_n = res["first_name"]
+        last_n = res["last_name"]
+        text = (
+            f"📘 <b>Facebook Name</b> ({res['meta']})\n\n"
+            f"🔹 <b>First Name:</b> <code>{first_n}</code>\n"
+            f"🔹 <b>Last Name:</b> <code>{last_n or first_n}</code>"
+        )
+        inline_rows = [[
+            ikb_btn("📋 Copy First", copy_text=first_n, style="primary"),
+            ikb_btn("📋 Copy Last", copy_text=last_n or first_n, style="primary"),
+        ]]
+        await target_msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=reply_kb)
+        await target_msg.reply_text("👆 এক ক্লিকে আলাদাভাবে কপি করতে নিচের বাটন ব্যবহার করুন:", reply_markup=InlineKeyboardMarkup(inline_rows))
+    elif kind == "ig_name":
+        full_n = res["full_name"]
+        text = f"📸 <b>Instagram Name</b> ({res['meta']})\n\n👤 <b>Name:</b> <code>{full_n}</code>"
+        await target_msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=reply_kb)
+    elif kind == "ig_both":
+        full_n = res["full_name"]
+        uname = res["username"]
+        text = (
+            f"📸 <b>Instagram Name + Username</b> ({res['meta']})\n\n"
+            f"👤 <b>Name:</b> <code>{full_n}</code>\n"
+            f"🆔 <b>Username:</b> <code>{uname}</code>"
+        )
+        await target_msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=reply_kb)
+    else:
+        uname = res["username"]
+        text = f"🆔 <b>Username</b> ({res['meta']})\n\n<code>{uname}</code>"
+        await target_msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=reply_kb)
+
+
+async def _pop_admin_gen_item_v2(uid: int, kind: str, src_mode: str) -> Dict[str, Any]:
+    now_str = datetime.datetime.now(BD_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    full_name = ""
+    uname = ""
+    meta_parts = []
+
+    need_name = kind in ("fb_name", "ig_name", "ig_both")
+    need_uname = kind in ("uname", "ig_both")
+
+    if need_name:
+        if src_mode == "stock":
+            row = await db.fetchone("SELECT * FROM name_stock WHERE status = 'available' ORDER BY id ASC LIMIT 1")
+            if not row:
+                return {"ok": False, "error": "Name Stock খালি! নতুন Name আপলোড করুন অথবা Auto মোড ব্যবহার করুন।"}
+            await db.execute("UPDATE name_stock SET status = 'used', used_by = ?, used_at = ? WHERE id = ?", (uid, now_str, row["id"]))
+            tot = (await db.fetchone("SELECT COUNT(*) AS c FROM name_stock"))["c"]
+            used = (await db.fetchone("SELECT COUNT(*) AS c FROM name_stock WHERE status = 'used'"))["c"]
+            full_name = row["full_name"].strip()
+            meta_parts.append(f"Name Stock: {used}/{tot} | বাকি {tot - used}")
+        else:
+            full_name = f"{random.choice(FIRST_NAMES)} {random.choice(LAST_NAMES)}"
+            meta_parts.append("Auto Generated")
+
+    if need_uname:
+        if src_mode == "stock":
+            row = await db.fetchone("SELECT * FROM username_stock WHERE status = 'available' ORDER BY id ASC LIMIT 1")
+            if not row:
+                return {"ok": False, "error": "Username Stock খালি! নতুন Username আপলোড করুন অথবা Auto মোড ব্যবহার করুন।"}
+            await db.execute("UPDATE username_stock SET status = 'used', used_by = ?, used_at = ? WHERE id = ?", (uid, now_str, row["id"]))
+            tot = (await db.fetchone("SELECT COUNT(*) AS c FROM username_stock"))["c"]
+            used = (await db.fetchone("SELECT COUNT(*) AS c FROM username_stock WHERE status = 'used'"))["c"]
+            uname = row["username"].strip()
+            meta_parts.append(f"User Stock: {used}/{tot} | বাকি {tot - used}")
+        else:
+            uname = f"{random.choice(FIRST_NAMES).lower()}{random.choice(LAST_NAMES).lower()}{random.randint(100, 9999)}"
+            if "Auto Generated" not in meta_parts:
+                meta_parts.append("Auto Generated")
+
+    parts = full_name.split() if full_name else []
+    first_name = parts[0] if parts else ""
+    last_name = " ".join(parts[1:]) if len(parts) > 1 else ""
+
+    return {
+        "ok": True,
+        "full_name": full_name,
+        "first_name": first_name,
+        "last_name": last_name,
+        "username": uname,
+        "meta": " • ".join(meta_parts),
+    }
+
+
 async def handle_admin_callback(query, context: ContextTypes.DEFAULT_TYPE, data: str) -> None:
     global _CATS_CACHE, _ADMINS_CACHE
     uid = query.from_user.id
@@ -2445,57 +2633,65 @@ async def handle_admin_callback(query, context: ContextTypes.DEFAULT_TYPE, data:
         return
 
     # --------------------------------------------------------------------------
-    # CONTINUOUS ADMIN 2FA, NAME GENERATOR & HOTMAIL OTP TOOL
+    # CONTINUOUS ADMIN 2FA, NAME GENERATOR (FB/IG) & HOTMAIL OTP TOOL
     # --------------------------------------------------------------------------
     if action == "gen_tools":
-        n_tot = (await db.fetchone("SELECT COUNT(*) AS c FROM name_stock"))["c"]
-        n_used = (await db.fetchone("SELECT COUNT(*) AS c FROM name_stock WHERE status = 'used'"))["c"]
-        u_tot = (await db.fetchone("SELECT COUNT(*) AS c FROM username_stock"))["c"]
-        u_used = (await db.fetchone("SELECT COUNT(*) AS c FROM username_stock WHERE status = 'used'"))["c"]
-        h_rem = (await db.fetchone("SELECT COUNT(*) AS c FROM hotmail_stock WHERE status = 'available'"))["c"]
-
-        kb = [
-            [ikb_btn("👤 Name Generator (Continuous)", callback_data="adm:gen_name_pick", style="success")],
-            [ikb_btn("🆔 Username Generator (Continuous)", callback_data="adm:gen_uname_pick", style="success")],
-            [ikb_btn("🔐 2FA Code Generator (Continuous)", callback_data="adm:adm_2fa_ask", style="primary")],
-            [ikb_btn("📩 Mail OTP Reader (Continuous)", callback_data="adm:adm_hm_otp_ask", style="primary")],
-            [ikb_btn("⬅️ Back to Admin Panel", callback_data="adm:home", style="primary")],
-        ]
-        txt = (
-            "🔐 <b>Admin 2FA & Name Generator</b>\n\n"
-            f"👤 <b>Name Stock:</b> মোট {n_tot} | ইউজড {n_used} | বাকি <b>{n_tot - n_used}</b>\n"
-            f"🆔 <b>Username Stock:</b> মোট {u_tot} | ইউজড {u_used} | বাকি <b>{u_tot - u_used}</b>\n"
-            f"📧 <b>Mail Stock বাকি:</b> <b>{h_rem}টি</b>\n\n"
-            "💡 যেকোনো অপশনে একবার ঢুকলে <b>❌ Cancel</b> না করা পর্যন্ত একের পর এক কোড বা নাম নিতে পারবেন।"
-        )
-        await query.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb))
+        txt, kb = await build_gen_tools_view()
+        await query.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=kb)
         return
 
-    if action in ("gen_name_pick", "gen_uname_pick"):
-        kind = "name" if action == "gen_name_pick" else "uname"
+    if action == "gen_name_pick":
         kb = [
-            [ikb_btn("📦 স্টকের (Uploaded Stock) নেব", callback_data=f"adm:gen_cont:{kind}:stock", style="success")],
-            [ikb_btn("🤖 বটের অটো-জেনারেটেড নেব", callback_data=f"adm:gen_cont:{kind}:auto", style="primary")],
+            [ikb_btn("📦 স্টকের (Uploaded Stock) নেব", callback_data="adm:gen_name_plat:stock", style="success")],
+            [ikb_btn("🤖 বটের অটো-জেনারেটেড নেব", callback_data="adm:gen_name_plat:auto", style="primary")],
             [ikb_btn("⬅️ Back", callback_data="adm:gen_tools", style="primary")],
         ]
-        await query.edit_message_text("কোন সোর্স থেকে একের পর এক নিতে চান?", reply_markup=InlineKeyboardMarkup(kb))
+        await query.edit_message_text("👤 <b>Name Generator</b>\nকোন সোর্স থেকে নাম নিতে চান?", parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb))
+        return
+
+    if action == "gen_name_plat":
+        src_mode = parts[2]
+        src_lbl = "📦 Stock" if src_mode == "stock" else "🤖 Auto"
+        kb = [
+            [ikb_btn("📘 Facebook", callback_data=f"adm:gen_fb_menu:{src_mode}", style="primary")],
+            [ikb_btn("📸 Instagram", callback_data=f"adm:gen_ig_menu:{src_mode}", style="success")],
+            [ikb_btn("⬅️ Back", callback_data="adm:gen_name_pick", style="primary")],
+        ]
+        await query.edit_message_text(f"👤 <b>Name Generator ({src_lbl})</b>\nকোন প্ল্যাটফর্মের জন্য নাম নেবেন?", parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb))
+        return
+
+    if action == "gen_fb_menu":
+        src_mode = parts[2]
+        await query.edit_message_text(
+            "📘 <b>Facebook Name Generator</b>\nনিচের বাটনে ক্লিক করলে নামটি <b>First Name</b> এবং <b>Last Name</b> দুটি ভাগে আসবে:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=build_fb_name_menu_kb(src_mode),
+        )
+        return
+
+    if action == "gen_ig_menu":
+        src_mode = parts[2]
+        await query.edit_message_text(
+            "📸 <b>Instagram Name Generator</b>\nশুধু নাম নাকি নাম + ইউজারনেম নিতে চান?",
+            parse_mode=ParseMode.HTML,
+            reply_markup=build_ig_name_menu_kb(src_mode),
+        )
+        return
+
+    if action == "gen_uname_pick":
+        await query.edit_message_text("🆔 <b>Username Generator</b>\nকোন সোর্স থেকে ইউজারনেম নিতে চান?", parse_mode=ParseMode.HTML, reply_markup=build_uname_pick_kb())
         return
 
     if action == "gen_cont":
         kind, src_mode = parts[2], parts[3]
         context.user_data["state"] = f"adm_cont_gen:{kind}:{src_mode}"
-        val, info = await _pop_admin_gen_item(uid, kind, src_mode)
-        await query.message.reply_text(
-            f"{info}\n<code>{val}</code>\n\n👇 পরবর্তীটার জন্য নিচের <b>➡️ Next</b> বাটনে চাপুন বা যেকোনো টেক্সট পাঠান (বন্ধ করতে ❌ Cancel):",
-            parse_mode=ParseMode.HTML,
-            reply_markup=ReplyKeyboardMarkup([[kb_btn("➡️ Next", style="success"), kb_btn("❌ Cancel", style="danger")]], resize_keyboard=True),
-        )
+        await send_admin_gen_item_message(query.message, uid, kind, src_mode, include_kb=True)
         return
 
     if action == "adm_2fa_ask":
         context.user_data["state"] = "adm_2fa_secret"
         await query.message.reply_text(
-            "🔐 <b>Continuous 2FA Mode চালু!</b>\nএকটির পর একটি 2FA Key পেস্ট করুন (বন্ধ করতে ❌ Cancel চাপুন):",
+            "🔐 <b>Continuous 2FA Mode চালু!</b>\nএকটির পর একটি 2FA Key পেস্ট করুন (আগের পেজে ফিরতে ❌ Cancel চাপুন):",
             parse_mode=ParseMode.HTML,
             reply_markup=ReplyKeyboardMarkup([[kb_btn("❌ Cancel", style="danger")]], resize_keyboard=True),
         )
@@ -2504,7 +2700,7 @@ async def handle_admin_callback(query, context: ContextTypes.DEFAULT_TYPE, data:
     if action == "adm_hm_otp_ask":
         context.user_data["state"] = "adm_hm_otp_token"
         await query.message.reply_text(
-            "📩 <b>Continuous Mail OTP Reader চালু!</b>\nযেকোনো Hotmail / Outlook / FR Outlook টোকেন পেস্ট করুন (বন্ধ করতে ❌ Cancel):",
+            "📩 <b>Continuous Mail OTP Reader চালু!</b>\nযেকোনো Hotmail / Outlook / FR Outlook টোকেন পেস্ট করুন (আগের পেজে ফিরতে ❌ Cancel চাপুন):",
             parse_mode=ParseMode.HTML,
             reply_markup=ReplyKeyboardMarkup([[kb_btn("❌ Cancel", style="danger")]], resize_keyboard=True),
         )
@@ -2565,7 +2761,7 @@ async def handle_admin_callback(query, context: ContextTypes.DEFAULT_TYPE, data:
         return
 
     # --------------------------------------------------------------------------
-    # STOCK & GENERATOR MODE MANAGER (INCL. 6 MAIL TYPES + MIXED/INDIVIDUAL)
+    # STOCK & GENERATOR MODE MANAGER
     # --------------------------------------------------------------------------
     if action == "stock_mgr":
         mode = await get_setting("name_gen_mode", "stock_fallback")
@@ -3118,6 +3314,8 @@ async def handle_admin_callback(query, context: ContextTypes.DEFAULT_TYPE, data:
             [ikb_btn("🔐 2FA Live Code (2fa_generate)", callback_data=f"adm:step_add:{sub_id}:2fa_generate:any", style="success")],
             [ikb_btn("📧 Mail (User Token + OTP)", callback_data=f"adm:step_mail_pick:{sub_id}:hotmail_token", style="success")],
             [ikb_btn("📦 Mail (Bot Stock + OTP)", callback_data=f"adm:step_mail_pick:{sub_id}:hotmail_stock_otp", style="primary")],
+            [ikb_btn("📩 Hotmail/Outlook (No OTP • শুধু মেইল)", callback_data=f"adm:step_add:{sub_id}:mail_only_hotmail:any", style="success")],
+            [ikb_btn("📨 Gmail (No OTP • শুধু মেইল)", callback_data=f"adm:step_add:{sub_id}:mail_only_gmail:any", style="success")],
             [ikb_btn("🍪 Cookies + Dup Check (cookies)", callback_data=f"adm:step_add:{sub_id}:cookies:any", style="primary")],
             [ikb_btn("📝 Normal Text (text)", callback_data=f"adm:step_add:{sub_id}:text:any", style="primary")],
             [ikb_btn("⬅️ Back", callback_data=f"adm:sub:{sub_id}", style="primary")],
@@ -3136,7 +3334,7 @@ async def handle_admin_callback(query, context: ContextTypes.DEFAULT_TYPE, data:
         sub_id, vtype, mtype = parts[2], parts[3], parts[4]
         context.user_data["state"] = f"adm_step_add:{sub_id}:{vtype}:{mtype}"
         await query.edit_message_text(
-            f"Type: <code>{vtype}</code> ({mtype})\nএবার <code>Button Name | Prompt Message</code> লিখে পাঠান:\nউদাহরণ: <code>Outlook OTP | আপনার Outlook টোকেন দিন:</code>",
+            f"Type: <code>{vtype}</code> ({mtype})\nএবার <code>Button Name | Prompt Message</code> লিখে পাঠান:\nউদাহরণ: <code>Gmail Submit | আপনার Gmail দিন:</code>",
             parse_mode=ParseMode.HTML,
             reply_markup=back_to_admin_kb(),
         )
@@ -3654,30 +3852,6 @@ async def handle_admin_callback(query, context: ContextTypes.DEFAULT_TYPE, data:
         return
 
 
-async def _pop_admin_gen_item(uid: int, kind: str, src_mode: str) -> Tuple[str, str]:
-    now_str = datetime.datetime.now(BD_TZ).strftime("%Y-%m-%d %H:%M:%S")
-    if kind == "name":
-        if src_mode == "stock":
-            row = await db.fetchone("SELECT * FROM name_stock WHERE status = 'available' ORDER BY id ASC LIMIT 1")
-            if row:
-                await db.execute("UPDATE name_stock SET status = 'used', used_by = ?, used_at = ? WHERE id = ?", (uid, now_str, row["id"]))
-                tot = (await db.fetchone("SELECT COUNT(*) AS c FROM name_stock"))["c"]
-                used = (await db.fetchone("SELECT COUNT(*) AS c FROM name_stock WHERE status = 'used'"))["c"]
-                return row["full_name"], f"👤 <b>Stock Name</b> (Used: {used}/{tot} | বাকি: {tot - used})"
-            return "স্টক খালি!", "⚠️ Name Stock শেষ! অটো জেনারেট করতে Auto মোড বেছে নিন:"
-        return f"{random.choice(FIRST_NAMES)} {random.choice(LAST_NAMES)}", "🤖 <b>Auto-Generated Name:</b>"
-    else:
-        if src_mode == "stock":
-            row = await db.fetchone("SELECT * FROM username_stock WHERE status = 'available' ORDER BY id ASC LIMIT 1")
-            if row:
-                await db.execute("UPDATE username_stock SET status = 'used', used_by = ?, used_at = ? WHERE id = ?", (uid, now_str, row["id"]))
-                tot = (await db.fetchone("SELECT COUNT(*) AS c FROM username_stock"))["c"]
-                used = (await db.fetchone("SELECT COUNT(*) AS c FROM username_stock WHERE status = 'used'"))["c"]
-                return row["username"], f"🆔 <b>Stock Username</b> (Used: {used}/{tot} | বাকি: {tot - used})"
-            return "স্টক খালি!", "⚠️ Username Stock শেষ!"
-        return f"{random.choice(FIRST_NAMES).lower()}{random.choice(LAST_NAMES).lower()}{random.randint(100,9999)}", "🤖 <b>Auto-Generated Username:</b>"
-
-
 # ==============================================================================
 # MESSAGE & STATE HANDLERS
 # ==============================================================================
@@ -3872,7 +4046,7 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         context.user_data["state"] = "user_ai_chat"
         await update.message.reply_text(
-            "🤖 <b>AI Assistant চালু হয়েছে!</b>\nআপনার যেকোনো প্রশ্ন বা কথা লিখুন—আর অন্য কোনো কাজে যেতে চাইলে নিচের যেকোনো বাটনে চাপ দিন:",
+            "🤖 <b>Groq AI Assistant চালু হয়েছে!</b>\nআপনার যেকোনো প্রশ্ন বা কথা লিখুন—আর অন্য কোনো কাজে যেতে চাইলে নিচের যেকোনো বাটনে চাপ দিন:",
             parse_mode=ParseMode.HTML,
             reply_markup=await main_keyboard(uid),
         )
@@ -3897,6 +4071,29 @@ async def handle_stateful_message(update: Update, context: ContextTypes.DEFAULT_
     if text in ("❌ Cancel", "Cancel") and not state.startswith("adm_emsg:"):
         context.user_data.pop("state", None)
         context.user_data.pop("wd_data", None)
+
+        # Keep admin inside Admin Panel and step back to the exact previous page!
+        if state.startswith("adm_") and await is_admin(uid):
+            await msg.reply_text("🔙 আগের পেজে ফিরে আসা হয়েছে।", reply_markup=await main_keyboard(uid))
+            if state.startswith("adm_cont_gen:"):
+                _, kind, src_mode = state.split(":", 2)
+                if kind == "fb_name":
+                    await msg.reply_text("📘 <b>Facebook Name Generator</b>", parse_mode=ParseMode.HTML, reply_markup=build_fb_name_menu_kb(src_mode))
+                elif kind in ("ig_name", "ig_both"):
+                    await msg.reply_text("📸 <b>Instagram Name Generator</b>", parse_mode=ParseMode.HTML, reply_markup=build_ig_name_menu_kb(src_mode))
+                else:
+                    await msg.reply_text("🆔 <b>Username Generator</b>", parse_mode=ParseMode.HTML, reply_markup=build_uname_pick_kb())
+            elif state in ("adm_2fa_secret", "adm_hm_otp_token"):
+                txt, kb = await build_gen_tools_view()
+                await msg.reply_text(txt, parse_mode=ParseMode.HTML, reply_markup=kb)
+            else:
+                await msg.reply_text(
+                    "⚙️ <b>Admin Control Panel</b>",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=await admin_panel_keyboard(),
+                )
+            return
+
         await msg.reply_text("বাতিল করা হয়েছে।", reply_markup=await main_keyboard(uid))
         return
 
@@ -3919,7 +4116,7 @@ async def handle_stateful_message(update: Update, context: ContextTypes.DEFAULT_
         u_info = await ensure_user(update)
         u_ctx = f"Name={u_info.get('full_name')}, Balance={u_info.get('balance', 0):.2f} BDT, CompletedJobs={u_info.get('completed_jobs', 0)}"
         hist = context.user_data.get("ai_history", [])
-        ans = await ask_gemini_ai(text, bot_name, user_ctx=u_ctx, history=hist)
+        ans = await ask_groq_ai(text, bot_name, user_ctx=u_ctx, history=hist)
         hist.append({"role": "user", "content": text})
         hist.append({"role": "assistant", "content": ans})
         context.user_data["ai_history"] = hist[-12:]
@@ -4050,8 +4247,7 @@ async def handle_stateful_message(update: Update, context: ContextTypes.DEFAULT_
     # --- Admin Continuous & Stateful Handlers ---
     if state.startswith("adm_cont_gen:"):
         _, kind, src_mode = state.split(":", 2)
-        val, info = await _pop_admin_gen_item(uid, kind, src_mode)
-        await msg.reply_text(f"{info}\n<code>{val}</code>", parse_mode=ParseMode.HTML)
+        await send_admin_gen_item_message(msg, uid, kind, src_mode, include_kb=False)
         return
 
     if state == "adm_2fa_secret":
@@ -4998,7 +5194,7 @@ async def run_bot() -> None:
     await db.init()
     await warm_caches()
 
-    application = Application.builder().token(BOT_TOKEN).build()
+    application = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
     application.add_handler(CommandHandler("start", start_cmd))
     application.add_handler(CommandHandler("admin", admin_cmd))
     application.add_handler(CallbackQueryHandler(callback_router))
